@@ -1,5 +1,5 @@
 #!/bin/bash
-# DeepSeek-V4.1-Flash-1017 + Project Maya installer for Ubuntu 26.04 LTS (Resolute Raccoon), x86_64,
+# DeepSeek-V4.1-Flash-1214 + Project Maya installer for Ubuntu 26.04 LTS (Resolute Raccoon), x86_64,
 # Server or Desktop.
 #
 #   bash install-deepseek-maya.sh [options]     install or update in place
@@ -7,8 +7,8 @@
 #
 # Compiling the engine, downloading the model and writing the engine configuration are left
 # to Maya's own setup (maya.sh).  This installer adds the CUDA toolkit and the other apt
-# packages, the service user, the systemd unit, the nginx site, ufw rules, GPU and network
-# interface selection and uninstall.
+# packages, the service user, the systemd unit, the nginx site, ufw rules, the selection of
+# GPUs and network interfaces, and uninstall.
 #
 # See README.md or --help for the options.
 
@@ -19,7 +19,6 @@ readonly DSMAYAINS_APP_NAME="deepseek-maya"
 readonly DSMAYAINS_CONF_DIR="/etc/$DSMAYAINS_APP_NAME"
 readonly DSMAYAINS_CONF_FILE="$DSMAYAINS_CONF_DIR/install.conf"
 readonly DSMAYAINS_ENV_FILE="$DSMAYAINS_CONF_DIR/maya.env"
-readonly DSMAYAINS_NGINX_KEY_FILE="$DSMAYAINS_CONF_DIR/nginx-key.conf"
 readonly DSMAYAINS_UNIT="$DSMAYAINS_APP_NAME.service"
 readonly DSMAYAINS_UNIT_DIR="/etc/systemd/system"
 readonly DSMAYAINS_NGINX_SITE="/etc/nginx/sites-available/$DSMAYAINS_APP_NAME"
@@ -30,17 +29,27 @@ readonly DSMAYAINS_MARKER=".$DSMAYAINS_APP_NAME-installation"
 # Project Maya release (pinned).  The archive of the tag is downloaded with curl; it is not
 # verified with a checksum (GitHub does not guarantee that generated archives stay
 # byte-identical).  Everything else is downloaded and verified by Maya's setup.
-readonly DSMAYAINS_MAYA_VERSION="1.1.63"
+readonly DSMAYAINS_MAYA_VERSION="1.2.48"
 readonly DSMAYAINS_MAYA_URL="https://github.com/mw00/project-maya/archive/refs/tags/v$DSMAYAINS_MAYA_VERSION.tar.gz"
-# Name of the model in Maya (--model) and of its folder under models/ (with "-GGUF").
-readonly DSMAYAINS_MODEL="DeepSeek-V4.1-Flash-1017"
+# The model as it is shown, and the name Maya's server gives it (/v1/models).  Maya's --model
+# takes the setup id of a quantization, and the configuration and the folders are named
+# after the quantization: see DSMAYAINS_QUANT.
+readonly DSMAYAINS_MODEL="DeepSeek-V4.1-Flash-1214"
+readonly DSMAYAINS_MODEL_NAME="deepseek-v4.1-flash-1214"
 # Maya requires NVIDIA driver 580 or later when the engine is built with CUDA 13, and
 # CUDA 13 cannot compile for a compute capability below 7.5 (RTX 20 series).
 readonly DSMAYAINS_NVIDIA_MIN_DRIVER="580"
 readonly DSMAYAINS_MIN_COMPUTE_CAP="7.5"
-# Maya's speed calibration (--drafting measure) does nothing when the GPU has more than
-# this much memory (MiB) in use.
-readonly DSMAYAINS_GPU_BUSY_MIB=1024
+# Maya's speed calibration (--drafting measure) and its tuning (--calibrate) do nothing
+# when one of the GPUs has more than this much memory (MiB) in use: more than a display
+# takes, by Maya's reckoning (maya.py, DISPLAY_MIB).
+readonly DSMAYAINS_GPU_BUSY_MIB=1536
+# Maya splits the layers of the model across this many GPUs at most (--gpus).
+readonly DSMAYAINS_MAX_GPUS=16
+# The default selection leaves out a GPU with less than this share (percent) of the memory
+# of the largest usable GPU, as Maya's own setup does: such a card gets whole layers of the
+# split like the others and runs out of memory.
+readonly DSMAYAINS_SMALL_GPU_PERCENT=25
 # The units of glm-maya-installer-for-resolute and qwen-strata-installer-for-resolute:
 # never run together with this service.
 readonly DSMAYAINS_EXCLUSIVE_UNITS="glm-maya.service qwen-strata.service"
@@ -49,26 +58,24 @@ readonly DSMAYAINS_PLAMO_UNITS="plamo-3-translate-llama.service plamo-3-translat
 
 readonly DSMAYAINS_BASE_PACKAGES="cuda-toolkit-13 build-essential python3 python3-venv nginx-full curl ca-certificates tar pciutils"
 
-# Quantizations: "<Maya's --ds4-quant> <folder under models/DeepSeek-V4.1-Flash-1017-GGUF/>
-# <provider> <download, GB> <GPU memory + RAM for the whole model, GB>".
-# Figures from Maya 1.1.63 (tools/ds4/download_gguf.json, docs/MEMORY.md).  Unsloth's files
-# are used with Maya's Q6_K Engram tables (161 GB), which is included in the download.
+# Quantizations: "<Maya's setup id (--model); with "maya-" before it, the name of the
+# configuration> <Maya's key (installer.ds4_quant in the configuration)> <folder under
+# models/> <provider> <download, GB> <GPU memory + RAM for the whole model, GB>".
+# These are the GGUF files of the model that Maya's own setup lists.  Figures from Maya
+# 1.2.48 (tools/ds4/download_1214.json): the download includes the DSpark drafter (4.3 GB)
+# and the vision tower (1 GB).  Unsloth's files are used with Maya's Q6_K n-gram (Engram)
+# tables (161 GB, included in the download) in place of their own table file, which is not
+# downloaded.
 declare -A DSMAYAINS_QUANT=(
-  [Maya-XS]="maya-xs Maya-XS Project-Maya 278 121"
-  [Maya-S]="maya-s Maya-S Project-Maya 340 186"
-  [UD-IQ1_S]="gguf-iq1_s UD-IQ1_S Unsloth 284 123"
-  [UD-IQ1_M]="gguf-iq1_m UD-IQ1_M Unsloth 301 140"
-  [UD-IQ2_XXS]="gguf-iq2_xxs UD-IQ2_XXS Unsloth 327 166"
-  [UD-Q2_K_XL]="gguf-q2_k_xl UD-Q2_K_XL Unsloth 361 200"
-  [UD-IQ3_XXS]="gguf-iq3_xxs UD-IQ3_XXS Unsloth 395 234"
-  [UD-IQ3_S]="gguf-iq3_s UD-IQ3_S Unsloth 424 263"
-  [UD-Q3_K_XL]="gguf-q3_k_xl UD-Q3_K_XL Unsloth 444 283"
-  [UD-Q4_K_XL]="gguf-q4 UD-Q4_K_XL Unsloth 459 298"
-  [UD-Q8_K_XL]="gguf-q8 UD-Q8_K_XL Unsloth 467 306"
+  [Maya-XS]="deepseek-1214-maya-xs 1214-maya-xs DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-XS Project-Maya 283 121"
+  [Maya-S]="deepseek-1214-maya-s 1214-maya-s DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-S Project-Maya 316 154"
+  [Maya-M]="deepseek-1214-maya-m 1214-maya-m DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-M Project-Maya 338 177"
+  [UD-Q4_K_XL]="deepseek-1214-ud-q4_k_xl 1214-gguf-q4 DeepSeek-V4.1-Flash-1214-GGUF/UD-Q4_K_XL Unsloth 465 298"
+  [UD-Q8_K_XL]="deepseek-1214-ud-q8_k_xl 1214-gguf-q8 DeepSeek-V4.1-Flash-1214-GGUF/UD-Q8_K_XL Unsloth 472 306"
 )
-readonly DSMAYAINS_QUANTS="Maya-XS Maya-S UD-IQ1_S UD-IQ1_M UD-IQ2_XXS UD-Q2_K_XL UD-IQ3_XXS UD-IQ3_S UD-Q3_K_XL UD-Q4_K_XL UD-Q8_K_XL"
-# Disk space needed besides the model files: drafter, vision tower, pack, kept
-# conversations, llama.cpp source, build and .venv (bytes).
+readonly DSMAYAINS_QUANTS="Maya-XS Maya-S Maya-M UD-Q4_K_XL UD-Q8_K_XL"
+# Disk space needed besides the downloads: pack, kept conversations, llama.cpp source, build
+# and .venv (bytes).
 readonly DSMAYAINS_EXTRA_DISK=$((20 * 1000 * 1000 * 1000))
 # RAM (GiB) below which Maya is not expected to work (the minimum Maya names).
 readonly DSMAYAINS_MIN_RAM_GB=32
@@ -80,17 +87,18 @@ readonly DSMAYAINS_DRAFTING_MODES="skip measure on"
 readonly DSMAYAINS_HEALTH_TIMEOUT=3600
 
 # Settings: KEY -> default.  Values come from options > environment > install.conf > default.
-# GPU: empty = choose one GPU automatically (see validate_gpus).
-readonly DSMAYAINS_KEYS="DESTDIR USER QUANT GPU CTX_SIZE THINKING DRAFTING WEB_PORT MAYA_PORT INTERFACES WEB_API_KEY AGENT_API_KEY PARALLEL VISION"
+# GPU: empty or "auto" = the default GPUs, "all" = every usable GPU (see validate_gpus).
+readonly DSMAYAINS_KEYS="DESTDIR USER QUANT GPU CTX_SIZE THINKING DRAFTING WEB_PORT MAYA_PORT INTERFACES PARALLEL VISION"
 declare -A DSMAYAINS_DEFAULT=(
   [DESTDIR]=/opt/deepseek-maya [USER]=dsmaya [QUANT]=Maya-S [GPU]="" [CTX_SIZE]=524288
   [THINKING]=high [DRAFTING]=skip [WEB_PORT]=58080 [MAYA_PORT]=58081 [INTERFACES]=all
-  [WEB_API_KEY]=no [AGENT_API_KEY]=no [PARALLEL]=1 [VISION]=yes
+  [PARALLEL]=1 [VISION]=yes
 )
 declare -A DSMAYAINS_ARG=() DSMAYAINS_VAL=() DSMAYAINS_SAVED=() DSMAYAINS_FROM_USER=()
 DSMAYAINS_ACTION=install
 DSMAYAINS_ASSUME_YES=no
 DSMAYAINS_OPEN_PORTS=""   # yes/no: open the port in ufw; empty: ask when ufw is active
+DSMAYAINS_CALIBRATE=""    # yes/no: Maya's tuning in this run; empty: yes.  Never saved.
 DSMAYAINS_INTERACTIVE=no
 [[ -t 0 ]] && DSMAYAINS_INTERACTIVE=yes
 DSMAYAINS_UFW_RULES=""    # ufw rules added by the installer: PORT (any interface) or PORT@INTERFACE
@@ -109,23 +117,26 @@ usage() {
   cat <<EOF
 Usage: bash $(basename "$0") [options]
 
-Installs DeepSeek-V4.1-Flash-1017 with the Project Maya $DSMAYAINS_MAYA_VERSION inference engine as a
+Installs $DSMAYAINS_MODEL with the Project Maya $DSMAYAINS_MAYA_VERSION inference engine as a
 systemd service behind nginx (web chat page and OpenAI/Anthropic-compatible API).
 Values that are not given are asked interactively; when standard input is
 not a terminal, defaults are used.  Re-running updates the installation.
+The web chat page and coding agents always need the API key, which is
+generated at the first installation and shown at the end.
 
 Options asked interactively when not given (environment variable in brackets):
   --destdir DIR            install directory and home of the service user
                            [DSMAYA_DESTDIR] (default ${DSMAYAINS_DEFAULT[DESTDIR]})
   --user NAME              service user [DSMAYA_USER] (default ${DSMAYAINS_DEFAULT[USER]})
-  --quant TYPE             Maya-XS, Maya-S (Project Maya), UD-IQ1_S, UD-IQ1_M,
-                           UD-IQ2_XXS, UD-Q2_K_XL, UD-IQ3_XXS, UD-IQ3_S, UD-Q3_K_XL,
-                           UD-Q4_K_XL or UD-Q8_K_XL (Unsloth)
-                           [DSMAYA_QUANT] (default ${DSMAYAINS_DEFAULT[QUANT]})
-  --gpu PCI                the GPU used by Maya, by PCI address such as 0000:03:00.0
-                           [DSMAYA_GPU] (default: the largest memory, then the most
-                           free memory, then the lowest PCI address; asked when two
-                           or more GPUs are usable)
+  --quant TYPE             Maya-XS, Maya-S, Maya-M (Project Maya), UD-Q4_K_XL or
+                           UD-Q8_K_XL (Unsloth) [DSMAYA_QUANT] (default ${DSMAYAINS_DEFAULT[QUANT]})
+  --gpu PCI[,PCI...]|auto|all
+                           the GPUs used by Maya, by PCI address such as
+                           0000:03:00.0; several GPUs share the layers of the
+                           model [DSMAYA_GPU] (default, and auto: every usable
+                           NVIDIA GPU but those with less than a quarter of the
+                           memory of the largest one; all: those too; asked when
+                           two or more GPUs are usable)
   --ctx-size N             maximum context in tokens: 262144 (256K), 524288 (512K),
                            786432 (768K; not tested by the Maya project) or
                            1048576 (1M) [DSMAYA_CTX_SIZE] (default ${DSMAYAINS_DEFAULT[CTX_SIZE]})
@@ -135,7 +146,7 @@ Options asked interactively when not given (environment variable in brackets):
   --drafting skip|measure|on
                            DeepSeek's DSpark drafter: skip = not used, nothing is
                            measured; measure = Maya measures it (10 to 30 minutes;
-                           the GPU must be free) and keeps it only if it is
+                           the GPUs must be free) and keeps it only if it is
                            faster; on = used without measuring
                            [DSMAYA_DRAFTING] (default ${DSMAYAINS_DEFAULT[DRAFTING]})
   --web-port PORT          web server (nginx) port [DSMAYA_WEB_PORT] (default ${DSMAYAINS_DEFAULT[WEB_PORT]})
@@ -144,11 +155,6 @@ Options asked interactively when not given (environment variable in brackets):
                            connections from other hosts [DSMAYA_INTERFACES] (default
                            all; asked when two or more interfaces have addresses);
                            127.0.0.1 always works
-  --web-api-key            require the API key for the web chat page
-  --no-web-api-key         do not require it (default) [DSMAYA_WEB_API_KEY=yes|no]
-  --agent-api-key          require the API key for the API used by coding agents
-  --no-agent-api-key       do not require it (default) [DSMAYA_AGENT_API_KEY=yes|no]
-                           The management paths always require the API key.
   --open-ports             open the web server port in ufw when ufw is active
   --no-open-ports          do not open ports in ufw [DSMAYA_OPEN_PORTS=yes|no]
                            (default: ask when ufw is active)
@@ -158,6 +164,14 @@ Options that are never asked:
                            context in GPU memory [DSMAYA_PARALLEL] (default ${DSMAYAINS_DEFAULT[PARALLEL]})
   --vision                 download the vision tower so that pictures can be read
   --no-vision              text only [DSMAYA_VISION=yes|no] (default ${DSMAYAINS_DEFAULT[VISION]})
+  --calibrate              let Maya tune the engine for this machine in this run:
+                           it starts the model several times (12 to 40 minutes on
+                           one GPU by Maya's estimate, more on several; needs the
+                           GPUs free) (default)
+  --no-calibrate           do not: Maya uses the result of an earlier tuning of
+                           the same machine and settings, if it has one
+                           [DSMAYA_CALIBRATE=yes|no]
+                           Not remembered: every run tunes unless it is given.
   --maya-port PORT         port of Maya on 127.0.0.1 [DSMAYA_MAYA_PORT] (default ${DSMAYAINS_DEFAULT[MAYA_PORT]})
 
 Actions:
@@ -220,17 +234,6 @@ ask() {  # ask KEY "prompt" [extra help]: sets VAL[KEY] unless given by option/e
   return 0
 }
 
-ask_bool() {  # ask_bool KEY "question": sets VAL[KEY] to yes/no unless given by option/env
-  local DSMAYAINS_key=$1 DSMAYAINS_default=n
-  [[ -n ${DSMAYAINS_FROM_USER[$DSMAYAINS_key]:-} || $DSMAYAINS_INTERACTIVE != yes ]] && return 0
-  [[ ${DSMAYAINS_VAL[$DSMAYAINS_key]} != yes ]] || DSMAYAINS_default=y
-  if ask_yn "$2" "$DSMAYAINS_default"; then
-    DSMAYAINS_VAL[$DSMAYAINS_key]=yes
-  else
-    DSMAYAINS_VAL[$DSMAYAINS_key]=no
-  fi
-}
-
 human() { numfmt --to=iec --suffix=B "$1"; }
 
 service_exists() { [[ -f $DSMAYAINS_UNIT_DIR/$1 ]]; }
@@ -238,13 +241,18 @@ service_exists() { [[ -f $DSMAYAINS_UNIT_DIR/$1 ]]; }
 # version_ge A B: is version A >= B (dotted numbers)?
 version_ge() { [[ $(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1) == "$2" ]]; }
 
-# quant_field N [QUANT]: field N (1 Maya's --ds4-quant, 2 folder, 3 provider, 4 download in
-# GB, 5 memory for the whole model in GB) of a quantization (default: the selected one).
+# quant_field N [QUANT]: field N (1 Maya's setup id, 2 Maya's key, 3 folder under models/,
+# 4 provider, 5 download in GB, 6 memory for the whole model in GB) of a quantization
+# (default: the selected one).
 quant_field() {
   local DSMAYAINS_fields
   read -r -a DSMAYAINS_fields <<<"${DSMAYAINS_QUANT[${2:-${DSMAYAINS_VAL[QUANT]}}]}"
   echo "${DSMAYAINS_fields[$(($1 - 1))]}"
 }
+
+# maya_name [QUANT]: the name Maya gives the files of a quantization in its tree: "maya-"
+# and its setup id (maya.py, ds4_config_path), e.g. maya-deepseek-1214-maya-s.
+maya_name() { echo "maya-$(quant_field 1 "${1:-}")"; }
 
 # ctx_label N: "512K" for 524288.
 ctx_label() {
@@ -269,6 +277,19 @@ print(json.dumps(v) if isinstance(v, (dict, list)) else v)
 ' "$@" 2>/dev/null || true
 }
 
+# config_arg FILE FLAG: print the value that follows FLAG in the engine arguments ("args")
+# of a configuration of Maya; prints nothing when it is not there.
+config_arg() {
+  python3 -I -c '
+import json, sys
+try:
+    a = json.load(open(sys.argv[1], encoding="utf-8"))["args"]
+    print(a[a.index(sys.argv[2]) + 1])
+except Exception:
+    sys.exit(0)
+' "$@" 2>/dev/null || true
+}
+
 cleanup_tmp() {
   [[ -z $DSMAYAINS_TMP ]] || rm -rf "$DSMAYAINS_TMP"
 }
@@ -287,12 +308,10 @@ parse_args() {
       --destdir=*|--user=*|--quant=*|--gpu=*|--ctx-size=*|--thinking=*|--drafting=*|--web-port=*|--maya-port=*|--interfaces=*|--parallel=*)
         DSMAYAINS_key=${DSMAYAINS_opt%%=*}; DSMAYAINS_key=${DSMAYAINS_key#--}; DSMAYAINS_key=${DSMAYAINS_key//-/_}; DSMAYAINS_key=${DSMAYAINS_key^^}
         DSMAYAINS_ARG[$DSMAYAINS_key]=${DSMAYAINS_opt#*=}; shift ;;
-      --web-api-key) DSMAYAINS_ARG[WEB_API_KEY]=yes; shift ;;
-      --no-web-api-key) DSMAYAINS_ARG[WEB_API_KEY]=no; shift ;;
-      --agent-api-key) DSMAYAINS_ARG[AGENT_API_KEY]=yes; shift ;;
-      --no-agent-api-key) DSMAYAINS_ARG[AGENT_API_KEY]=no; shift ;;
       --vision) DSMAYAINS_ARG[VISION]=yes; shift ;;
       --no-vision) DSMAYAINS_ARG[VISION]=no; shift ;;
+      --calibrate) DSMAYAINS_CALIBRATE=yes; shift ;;
+      --no-calibrate) DSMAYAINS_CALIBRATE=no; shift ;;
       --open-ports) DSMAYAINS_OPEN_PORTS=yes; shift ;;
       --no-open-ports) DSMAYAINS_OPEN_PORTS=no; shift ;;
       --yes|-y) DSMAYAINS_ASSUME_YES=yes; shift ;;
@@ -334,19 +353,25 @@ resolve_values() {
     DSMAYAINS_OPEN_PORTS=$(yesno "$DSMAYA_OPEN_PORTS")
     [[ -n $DSMAYAINS_OPEN_PORTS ]] || die "invalid value for DSMAYA_OPEN_PORTS: $DSMAYA_OPEN_PORTS (use yes or no)"
   fi
-  for DSMAYAINS_key in WEB_API_KEY AGENT_API_KEY VISION; do
-    DSMAYAINS_b=$(yesno "${DSMAYAINS_VAL[$DSMAYAINS_key]}")
-    [[ -n $DSMAYAINS_b ]] || die "invalid value for DSMAYA_$DSMAYAINS_key: ${DSMAYAINS_VAL[$DSMAYAINS_key]} (use yes or no)"
-    DSMAYAINS_VAL[$DSMAYAINS_key]=$DSMAYAINS_b
-  done
+  # --calibrate is for this run only: it is not among the keys saved in install.conf.
+  if [[ -z $DSMAYAINS_CALIBRATE && -n ${DSMAYA_CALIBRATE:-} ]]; then
+    DSMAYAINS_CALIBRATE=$(yesno "$DSMAYA_CALIBRATE")
+    [[ -n $DSMAYAINS_CALIBRATE ]] || die "invalid value for DSMAYA_CALIBRATE: $DSMAYA_CALIBRATE (use yes or no)"
+  fi
+  [[ -n $DSMAYAINS_CALIBRATE ]] || DSMAYAINS_CALIBRATE=yes
+  DSMAYAINS_b=$(yesno "${DSMAYAINS_VAL[VISION]}")
+  [[ -n $DSMAYAINS_b ]] || die "invalid value for DSMAYA_VISION: ${DSMAYAINS_VAL[VISION]} (use yes or no)"
+  DSMAYAINS_VAL[VISION]=$DSMAYAINS_b
   return 0
 }
 
 # ------------------------------------------------------------- GPU selection
 #
-# The model runs on one NVIDIA GPU.  It is selected by PCI address (stable across reboots)
-# and converted to the nvidia-smi index, which is what Maya's --gpu takes, when Maya's
-# setup is run.
+# The model runs on one NVIDIA GPU, or with its layers split across several.  Usable are the
+# NVIDIA GPUs that answer to nvidia-smi and that CUDA 13 can compile for (compute capability
+# DSMAYAINS_MIN_COMPUTE_CAP or higher).  By default all of them are used; any of them can be
+# selected.  GPUs are selected by PCI address (stable across reboots) and converted to the
+# nvidia-smi indexes, which is what Maya's --gpu and --gpus take, when Maya's setup is run.
 
 # Print the makers of display controllers (nvidia, amd, intel) found on PCI.
 gpu_vendors() {
@@ -383,39 +408,98 @@ nvidia_devices() {
   return 0
 }
 
-# Print "nvidia<TAB>PCI address<TAB>total MiB<TAB>used MiB<TAB>name" for each GPU Maya can
-# use (NVIDIA GPUs that answer to nvidia-smi).
-gpu_candidates() {
-  local DSMAYAINS_out DSMAYAINS_pci DSMAYAINS_total DSMAYAINS_used DSMAYAINS_name
+# Print "PCI address<TAB>compute capability" (e.g. 8.6) for each NVIDIA GPU whose compute
+# capability nvidia-smi reports.
+gpu_caps() {
+  local DSMAYAINS_out DSMAYAINS_pci DSMAYAINS_cap
+  DSMAYAINS_out=$(nvidia-smi --query-gpu=pci.bus_id,compute_cap --format=csv,noheader 2>/dev/null) || return 0
+  while IFS=, read -r DSMAYAINS_pci DSMAYAINS_cap; do
+    DSMAYAINS_pci=$(normalize_pci "$(trim "$DSMAYAINS_pci")"); DSMAYAINS_cap=$(trim "$DSMAYAINS_cap")
+    [[ -n $DSMAYAINS_pci && $DSMAYAINS_cap =~ ^[0-9]+\.[0-9]+$ ]] && printf '%s\t%s\n' "$DSMAYAINS_pci" "$DSMAYAINS_cap"
+  done <<<"$DSMAYAINS_out"
+  return 0
+}
+
+# Print "nvidia<TAB>PCI address<TAB>total MiB<TAB>used MiB<TAB>name<TAB>compute capability"
+# for each NVIDIA GPU that answers to nvidia-smi, in the order of nvidia-smi.  The compute
+# capability is "-" when nvidia-smi does not report it; no field is empty.
+gpu_all() {
+  local DSMAYAINS_out DSMAYAINS_caps DSMAYAINS_pci DSMAYAINS_total DSMAYAINS_used DSMAYAINS_name DSMAYAINS_cap
   command -v nvidia-smi >/dev/null 2>&1 || return 0
   DSMAYAINS_out=$(nvidia-smi --query-gpu=pci.bus_id,memory.total,memory.used,name --format=csv,noheader,nounits 2>/dev/null) || DSMAYAINS_out=""
+  DSMAYAINS_caps=$(gpu_caps)
   while IFS=, read -r DSMAYAINS_pci DSMAYAINS_total DSMAYAINS_used DSMAYAINS_name; do
     DSMAYAINS_pci=$(normalize_pci "$(trim "$DSMAYAINS_pci")")
     DSMAYAINS_total=$(trim "$DSMAYAINS_total"); DSMAYAINS_used=$(trim "$DSMAYAINS_used")
     [[ -n $DSMAYAINS_pci && $DSMAYAINS_total =~ ^[0-9]+$ ]] || continue
     [[ $DSMAYAINS_used =~ ^[0-9]+$ ]] || DSMAYAINS_used=0
-    printf 'nvidia\t%s\t%s\t%s\t%s\n' "$DSMAYAINS_pci" "$DSMAYAINS_total" "$DSMAYAINS_used" "$(trim "$DSMAYAINS_name")"
+    DSMAYAINS_name=$(trim "$DSMAYAINS_name")
+    DSMAYAINS_cap=$(awk -F '\t' -v p="$DSMAYAINS_pci" '$1 == p {print $2; exit}' <<<"$DSMAYAINS_caps")
+    printf 'nvidia\t%s\t%s\t%s\t%s\t%s\n' "$DSMAYAINS_pci" "$DSMAYAINS_total" "$DSMAYAINS_used" "${DSMAYAINS_name:-NVIDIA GPU}" "${DSMAYAINS_cap:--}"
   done <<<"$DSMAYAINS_out"
   return 0
 }
 
-# gpu_ranked CANDIDATES: sort the candidates by preference: the largest memory, then the
-# most free memory, then the PCI address.
-gpu_ranked() {
-  [[ -n $1 ]] || return 0
-  awk -F '\t' -v OFS='\t' '{print $0, $3 - $4}' <<<"$1" \
-    | LC_ALL=C sort -t $'\t' -k1,1r -k3,3nr -k6,6nr -k2,2 | cut -f1-5
+# Print the lines of gpu_all for the GPUs Maya can use: those CUDA 13 can compile for.  A
+# GPU whose compute capability is not reported counts as usable (preflight warns).
+gpu_candidates() {
+  local DSMAYAINS_line DSMAYAINS_cap
+  while IFS= read -r DSMAYAINS_line; do
+    [[ -n $DSMAYAINS_line ]] || continue
+    DSMAYAINS_cap=${DSMAYAINS_line##*$'\t'}
+    [[ $DSMAYAINS_cap == - ]] || version_ge "$DSMAYAINS_cap" "$DSMAYAINS_MIN_COMPUTE_CAP" || continue
+    printf '%s\n' "$DSMAYAINS_line"
+  done <<<"$(gpu_all)"
+  return 0
 }
 
-# gpu_selected CANDIDATES: print the candidate line of the GPU in VAL[GPU].
+# Print the lines of gpu_all for the NVIDIA GPUs that are too old for CUDA 13.
+gpu_too_old() {
+  local DSMAYAINS_line DSMAYAINS_cap
+  while IFS= read -r DSMAYAINS_line; do
+    [[ -n $DSMAYAINS_line ]] || continue
+    DSMAYAINS_cap=${DSMAYAINS_line##*$'\t'}
+    [[ $DSMAYAINS_cap != - ]] || continue
+    version_ge "$DSMAYAINS_cap" "$DSMAYAINS_MIN_COMPUTE_CAP" || printf '%s\n' "$DSMAYAINS_line"
+  done <<<"$(gpu_all)"
+  return 0
+}
+
+# gpu_sorted LINES: candidate lines in the order Maya's own setup gives the GPUs of a split:
+# the largest memory first (in whole GB), then the PCI address.  The first GPU leads.
+gpu_sorted() {
+  [[ -n $1 ]] || return 0
+  awk -F '\t' -v OFS='\t' '{print int($3 / 1024 + 0.5), $0}' <<<"$1" \
+    | LC_ALL=C sort -t $'\t' -k1,1nr -k3,3 | cut -f2-
+}
+
+# gpu_default CANDIDATES: the candidate lines of the default selection, in Maya's order:
+# every usable GPU, but not one with less than a quarter of the memory of the largest one,
+# and DSMAYAINS_MAX_GPUS at most.
+gpu_default() {
+  local DSMAYAINS_lines
+  [[ -n $1 ]] || return 0
+  DSMAYAINS_lines=$(awk -F '\t' -v pct="$DSMAYAINS_SMALL_GPU_PERCENT" '
+    { line[++n] = $0; total[n] = $3 + 0; if (total[n] > max) max = total[n] }
+    END { for (i = 1; i <= n; i++) if (total[i] * 100 >= max * pct) print line[i] }' <<<"$1")
+  gpu_sorted "$DSMAYAINS_lines" | sed -n "1,${DSMAYAINS_MAX_GPUS}p"
+}
+
+# gpu_selected CANDIDATES: print the candidate lines of the GPUs in VAL[GPU], in its order.
 gpu_selected() {
-  awk -F '\t' -v p="${DSMAYAINS_VAL[GPU]}" '$2 == p' <<<"$1"
+  local DSMAYAINS_p
+  for DSMAYAINS_p in ${DSMAYAINS_VAL[GPU]//,/ }; do
+    awk -F '\t' -v p="$DSMAYAINS_p" '$2 == p' <<<"$1"
+  done
 }
 
 # Stop early when Maya has nothing to run on: it has no CPU-only engine.
 require_gpu() {
-  local DSMAYAINS_vendors
+  local DSMAYAINS_vendors DSMAYAINS_old
   [[ -z $(gpu_candidates) ]] || return 0
+  DSMAYAINS_old=$(gpu_too_old | awk -F '\t' '{printf "%s%s (%s, compute capability %s)", (NR > 1 ? ", " : ""), $2, $5, $6}')
+  [[ -z $DSMAYAINS_old ]] \
+    || die "no NVIDIA GPU of this machine can be used: $DSMAYAINS_old. CUDA 13 cannot compile for a compute capability below $DSMAYAINS_MIN_COMPUTE_CAP; a GPU of the RTX 20 series or newer is needed"
   DSMAYAINS_vendors=$(gpu_vendors | paste -sd, -)
   if [[ $DSMAYAINS_vendors == *nvidia* ]]; then
     die "an NVIDIA GPU was found but nvidia-smi does not work; install the NVIDIA driver $DSMAYAINS_NVIDIA_MIN_DRIVER or later first (e.g. sudo ubuntu-drivers install), reboot and re-run"
@@ -423,32 +507,48 @@ require_gpu() {
   die "no NVIDIA GPU was found (detected: ${DSMAYAINS_vendors:-none}); this installer needs an NVIDIA GPU of the RTX 20 series or newer"
 }
 
-# Check VAL[GPU] (one PCI address) or choose the default GPU.
+# Check VAL[GPU] (PCI addresses separated by commas, "auto" or "all") or choose the default
+# GPUs, and put them in Maya's order.
 validate_gpus() {
-  local DSMAYAINS_v=${DSMAYAINS_VAL[GPU],,} DSMAYAINS_cands DSMAYAINS_list DSMAYAINS_a=""
+  local DSMAYAINS_v=${DSMAYAINS_VAL[GPU],,} DSMAYAINS_cands DSMAYAINS_list DSMAYAINS_tok DSMAYAINS_a DSMAYAINS_sel="" DSMAYAINS_lines DSMAYAINS_old DSMAYAINS_set=() DSMAYAINS_from=${DSMAYAINS_FROM_USER[GPU]:-}
   DSMAYAINS_cands=$(gpu_candidates)
   [[ -n $DSMAYAINS_cands ]] || die "no GPU that Maya can use was found"
   DSMAYAINS_list=$(cut -f2 <<<"$DSMAYAINS_cands")
-  if [[ -n $DSMAYAINS_v ]]; then
-    [[ $DSMAYAINS_v != all && $DSMAYAINS_v != *,* && $DSMAYAINS_v != *[[:space:]]* ]] \
-      || die "--gpu takes one GPU: this installer runs the model on a single GPU (given: ${DSMAYAINS_VAL[GPU]})"
-    DSMAYAINS_a=$(normalize_pci "$DSMAYAINS_v")
-    [[ -n $DSMAYAINS_a ]] || die "invalid PCI address in --gpu: ${DSMAYAINS_VAL[GPU]} (use e.g. 0000:03:00.0)"
+  [[ $DSMAYAINS_v != auto ]] || DSMAYAINS_v=""
+  [[ $DSMAYAINS_v != all ]] || DSMAYAINS_v=$(paste -sd, - <<<"$DSMAYAINS_list")
+  for DSMAYAINS_tok in ${DSMAYAINS_v//,/ }; do
+    DSMAYAINS_a=$(normalize_pci "$DSMAYAINS_tok")
+    [[ -n $DSMAYAINS_a ]] || die "invalid PCI address in --gpu: $DSMAYAINS_tok (use e.g. 0000:03:00.0, several separated by commas, or auto or all)"
     if ! grep -qx "$DSMAYAINS_a" <<<"$DSMAYAINS_list"; then
-      if [[ -n ${DSMAYAINS_FROM_USER[GPU]:-} ]]; then
+      if [[ -n $DSMAYAINS_from ]]; then
+        DSMAYAINS_old=$(gpu_too_old | awk -F '\t' -v p="$DSMAYAINS_a" '$2 == p {printf "%s, compute capability %s", $5, $6}')
+        [[ -z $DSMAYAINS_old ]] \
+          || die "GPU $DSMAYAINS_a ($DSMAYAINS_old) cannot be used: CUDA 13 cannot compile for a compute capability below $DSMAYAINS_MIN_COMPUTE_CAP (usable: $(paste -sd' ' <<<"$DSMAYAINS_list"))"
         die "GPU $DSMAYAINS_a is not an NVIDIA GPU that answers to nvidia-smi (usable: $(paste -sd' ' <<<"$DSMAYAINS_list"))"
       fi
-      warn "the saved GPU selection ($DSMAYAINS_v) does not match this machine; choosing a GPU again"
-      DSMAYAINS_a=""
+      warn "the saved GPU selection ($DSMAYAINS_v) does not match this machine; choosing the GPUs again"
+      DSMAYAINS_sel=""
+      break
     fi
+    [[ ",$DSMAYAINS_sel," == *",$DSMAYAINS_a,"* ]] || DSMAYAINS_sel+="${DSMAYAINS_sel:+,}$DSMAYAINS_a"
+  done
+  if [[ -n $DSMAYAINS_sel ]]; then
+    DSMAYAINS_VAL[GPU]=$DSMAYAINS_sel
+    DSMAYAINS_lines=$(gpu_selected "$DSMAYAINS_cands")
+  else
+    DSMAYAINS_lines=$(gpu_default "$DSMAYAINS_cands")
   fi
-  [[ -n $DSMAYAINS_a ]] || DSMAYAINS_a=$(gpu_ranked "$DSMAYAINS_cands" | sed -n '1p' | cut -f2)
-  DSMAYAINS_VAL[GPU]=$DSMAYAINS_a
+  DSMAYAINS_VAL[GPU]=$(gpu_sorted "$DSMAYAINS_lines" | cut -f2 | paste -sd, -)
+  read -r -a DSMAYAINS_set <<<"${DSMAYAINS_VAL[GPU]//,/ }"
+  ((${#DSMAYAINS_set[@]} >= 1)) || die "no GPU that Maya can use was found"
+  ((${#DSMAYAINS_set[@]} <= DSMAYAINS_MAX_GPUS)) \
+    || die "${#DSMAYAINS_set[@]} GPUs are selected: Maya splits the model across $DSMAYAINS_MAX_GPUS at most; name them with --gpu"
 }
 
-# Ask which GPU to use when two or more are usable.
+# Ask which GPUs to use when two or more are usable: all of them are listed with numbers, and
+# the default answer is the numbers of the default selection (or of the installation before).
 prompt_gpus() {
-  local DSMAYAINS_cands DSMAYAINS_pcis=() DSMAYAINS_pci DSMAYAINS_total DSMAYAINS_used DSMAYAINS_name DSMAYAINS_i DSMAYAINS_default="" DSMAYAINS_answer
+  local DSMAYAINS_cands DSMAYAINS_pcis=() DSMAYAINS_pci DSMAYAINS_total DSMAYAINS_used DSMAYAINS_name DSMAYAINS_cap DSMAYAINS_i DSMAYAINS_default="" DSMAYAINS_answer DSMAYAINS_tok DSMAYAINS_sel DSMAYAINS_ok DSMAYAINS_old
   [[ -z ${DSMAYAINS_FROM_USER[GPU]:-} && $DSMAYAINS_INTERACTIVE == yes ]] || return 0
   DSMAYAINS_cands=$(gpu_candidates)
   while IFS=$'\t' read -r _ DSMAYAINS_pci _; do
@@ -456,54 +556,87 @@ prompt_gpus() {
     DSMAYAINS_pcis+=("$DSMAYAINS_pci")
   done <<<"$DSMAYAINS_cands"
   ((${#DSMAYAINS_pcis[@]} >= 2)) || return 0
-  echo "GPUs that Maya can use (the model runs on one of them):"
+  echo "GPUs that Maya can use (the layers of the model are split across the selected ones):"
   DSMAYAINS_i=0
-  while IFS=$'\t' read -r _ DSMAYAINS_pci DSMAYAINS_total DSMAYAINS_used DSMAYAINS_name; do
+  while IFS=$'\t' read -r _ DSMAYAINS_pci DSMAYAINS_total DSMAYAINS_used DSMAYAINS_name DSMAYAINS_cap; do
     [[ -n $DSMAYAINS_pci ]] || continue
     DSMAYAINS_i=$((DSMAYAINS_i + 1))
-    printf '  %d) %s  %s (%s MiB, %s MiB in use)\n' "$DSMAYAINS_i" "$DSMAYAINS_pci" "$DSMAYAINS_name" "$DSMAYAINS_total" "$DSMAYAINS_used"
+    printf '  %d) %s  %s (%s MiB, %s MiB in use, compute capability %s)\n' "$DSMAYAINS_i" "$DSMAYAINS_pci" "$DSMAYAINS_name" "$DSMAYAINS_total" "$DSMAYAINS_used" "$DSMAYAINS_cap"
   done <<<"$DSMAYAINS_cands"
+  DSMAYAINS_old=$(gpu_too_old | awk -F '\t' '{printf "%s%s %s (compute capability %s)", (NR > 1 ? ", " : ""), $2, $5, $6}')
+  [[ -z $DSMAYAINS_old ]] || echo "Not usable, too old for CUDA 13: $DSMAYAINS_old"
   for DSMAYAINS_i in "${!DSMAYAINS_pcis[@]}"; do
-    [[ ${DSMAYAINS_VAL[GPU]} != "${DSMAYAINS_pcis[$DSMAYAINS_i]}" ]] || DSMAYAINS_default=$((DSMAYAINS_i + 1))
+    [[ ",${DSMAYAINS_VAL[GPU]}," != *",${DSMAYAINS_pcis[$DSMAYAINS_i]},"* ]] || DSMAYAINS_default+="${DSMAYAINS_default:+,}$((DSMAYAINS_i + 1))"
   done
   while :; do
-    read -r -p "GPU to use (one number) [$DSMAYAINS_default]: " DSMAYAINS_answer || die "no input"
+    read -r -p "GPUs to use (numbers such as 1,2, or all) [$DSMAYAINS_default]: " DSMAYAINS_answer || die "no input"
     DSMAYAINS_answer=$(trim "$DSMAYAINS_answer")
     DSMAYAINS_answer=${DSMAYAINS_answer:-$DSMAYAINS_default}
-    if [[ $DSMAYAINS_answer =~ ^[0-9]+$ ]] && ((DSMAYAINS_answer >= 1 && DSMAYAINS_answer <= ${#DSMAYAINS_pcis[@]})); then
-      DSMAYAINS_VAL[GPU]=${DSMAYAINS_pcis[$((DSMAYAINS_answer - 1))]}
+    if [[ ${DSMAYAINS_answer,,} == all ]]; then
+      DSMAYAINS_VAL[GPU]=$(IFS=,; echo "${DSMAYAINS_pcis[*]}")
       break
     fi
-    warn "answer one number between 1 and ${#DSMAYAINS_pcis[@]}"
+    DSMAYAINS_sel=""; DSMAYAINS_ok=yes
+    for DSMAYAINS_tok in ${DSMAYAINS_answer//,/ }; do
+      if [[ $DSMAYAINS_tok =~ ^[0-9]{1,4}$ ]] && ((10#$DSMAYAINS_tok >= 1 && 10#$DSMAYAINS_tok <= ${#DSMAYAINS_pcis[@]})); then
+        DSMAYAINS_i=$((10#$DSMAYAINS_tok - 1))
+        [[ ",$DSMAYAINS_sel," == *",${DSMAYAINS_pcis[$DSMAYAINS_i]},"* ]] || DSMAYAINS_sel+="${DSMAYAINS_sel:+,}${DSMAYAINS_pcis[$DSMAYAINS_i]}"
+      else
+        DSMAYAINS_ok=no
+      fi
+    done
+    if [[ $DSMAYAINS_ok == yes && -n $DSMAYAINS_sel ]]; then
+      DSMAYAINS_VAL[GPU]=$DSMAYAINS_sel
+      break
+    fi
+    warn "answer all, or numbers between 1 and ${#DSMAYAINS_pcis[@]} separated by commas"
   done
   validate_gpus
 }
 
-gpu_label() {
+# Print the selected GPUs, one per line.
+gpu_lines() {
   gpu_selected "$(gpu_candidates)" | awk -F '\t' '{printf "%s (%s, %s MiB)\n", $2, $5, $3}'
 }
 
-# Print the nvidia-smi index of the selected GPU, as Maya's --gpu takes it.
-gpu_index() {
-  local DSMAYAINS_id
-  DSMAYAINS_id=$(awk -F '\t' -v p="${DSMAYAINS_VAL[GPU]}" '$2 == p {print $1; exit}' <<<"$(nvidia_devices)")
-  [[ -n $DSMAYAINS_id ]] || die "GPU ${DSMAYAINS_VAL[GPU]} was not found among the NVIDIA GPUs; re-run the installer and select the GPU again"
-  echo "$DSMAYAINS_id"
+# Print the selected GPUs on one line.
+gpu_label() {
+  local DSMAYAINS_l
+  DSMAYAINS_l=$(gpu_lines | paste -sd'|' -)
+  echo "${DSMAYAINS_l//|/ + }"
 }
 
-# Print the CUDA compute capability (e.g. 8.6) of the selected GPU, or nothing when
-# nvidia-smi does not report it.
+# How many GPUs are selected.
+gpu_count() {
+  local DSMAYAINS_set=()
+  read -r -a DSMAYAINS_set <<<"${DSMAYAINS_VAL[GPU]//,/ }"
+  echo "${#DSMAYAINS_set[@]}"
+}
+
+# Print the nvidia-smi indexes of the selected GPUs, separated by commas and in the order of
+# the selection, as Maya's --gpu (one) and --gpus (several) take them.
+gpu_indexes() {
+  local DSMAYAINS_devs DSMAYAINS_p DSMAYAINS_id DSMAYAINS_out=""
+  DSMAYAINS_devs=$(nvidia_devices)
+  for DSMAYAINS_p in ${DSMAYAINS_VAL[GPU]//,/ }; do
+    DSMAYAINS_id=$(awk -F '\t' -v p="$DSMAYAINS_p" '$2 == p {print $1; exit}' <<<"$DSMAYAINS_devs")
+    [[ -n $DSMAYAINS_id ]] || die "GPU $DSMAYAINS_p was not found among the NVIDIA GPUs; re-run the installer and select the GPUs again"
+    DSMAYAINS_out+="${DSMAYAINS_out:+,}$DSMAYAINS_id"
+  done
+  [[ -n $DSMAYAINS_out ]] || die "no GPU is selected; re-run the installer and select the GPUs again"
+  echo "$DSMAYAINS_out"
+}
+
+# Print the lowest CUDA compute capability (e.g. 8.6) among the selected GPUs, or nothing
+# when nvidia-smi reports it for none of them.
 gpu_compute_cap() {
-  local DSMAYAINS_out DSMAYAINS_pci DSMAYAINS_cap
-  DSMAYAINS_out=$(nvidia-smi --query-gpu=pci.bus_id,compute_cap --format=csv,noheader 2>/dev/null) || return 0
-  while IFS=, read -r DSMAYAINS_pci DSMAYAINS_cap; do
-    DSMAYAINS_pci=$(normalize_pci "$(trim "$DSMAYAINS_pci")"); DSMAYAINS_cap=$(trim "$DSMAYAINS_cap")
-    if [[ $DSMAYAINS_pci == "${DSMAYAINS_VAL[GPU]}" && $DSMAYAINS_cap =~ ^[0-9]+\.[0-9]+$ ]]; then
-      echo "$DSMAYAINS_cap"
-      return 0
-    fi
-  done <<<"$DSMAYAINS_out"
-  return 0
+  gpu_selected "$(gpu_candidates)" | cut -f6 | grep -E '^[0-9]+\.[0-9]+$' | sort -V | sed -n '1p' || true
+}
+
+# Print the PCI addresses of the selected GPUs whose compute capability is not reported,
+# separated by ", ".
+gpu_cap_unknown() {
+  gpu_selected "$(gpu_candidates)" | awk -F '\t' '$6 == "-" {printf "%s%s", (n++ ? ", " : ""), $2}'
 }
 
 # Print the NVIDIA driver version (the oldest if the GPUs disagree), or nothing.
@@ -633,15 +766,13 @@ prompt_values() {
   ask USER "Service user"
   for DSMAYAINS_q in $DSMAYAINS_QUANTS; do
     read -r -a DSMAYAINS_f <<<"${DSMAYAINS_QUANT[$DSMAYAINS_q]}"
-    DSMAYAINS_list+=$(printf '  %-11s %-12s download %3s GB, GPU memory + RAM for the whole model about %3s GB' "$DSMAYAINS_q" "${DSMAYAINS_f[2]}" "${DSMAYAINS_f[3]}" "${DSMAYAINS_f[4]}")$'\n'
+    DSMAYAINS_list+=$(printf '  %-11s %-12s download %3s GB, GPU memory + RAM for the whole model about %3s GB' "$DSMAYAINS_q" "${DSMAYAINS_f[3]}" "${DSMAYAINS_f[4]}" "${DSMAYAINS_f[5]}")$'\n'
   done
-  ask QUANT "Quantization" "Quantizations of DeepSeek-V4.1-Flash-1017 (larger is closer to the original and needs more memory):"$'\n'"${DSMAYAINS_list%$'\n'}"
+  ask QUANT "Quantization" "Quantizations of $DSMAYAINS_MODEL (larger is closer to the original and needs more memory):"$'\n'"${DSMAYAINS_list%$'\n'}"
   ask CTX_SIZE "Maximum context in tokens" "Context sizes: 262144 (256K), 524288 (512K), 786432 (768K; not tested by the Maya project), 1048576 (1M)"
   ask THINKING "Thinking level (none, low, medium, high, xhigh, max, or 1-100)"
   ask DRAFTING "Drafting (skip: no drafter; measure: Maya measures it, 10 to 30 minutes; on: use the drafter)"
   ask WEB_PORT "Web server port"
-  ask_bool WEB_API_KEY "Require the API key for the web chat page?"
-  ask_bool AGENT_API_KEY "Require the API key for the API used by coding agents?"
 }
 
 validate() {
@@ -685,36 +816,37 @@ validate() {
   validate_interfaces
 }
 
-key_label() { if [[ $1 == yes ]]; then echo "required"; else echo "not required"; fi; }
-
 thinking_label() {
   if [[ ${DSMAYAINS_VAL[THINKING]} =~ ^[0-9]+$ ]]; then echo "${DSMAYAINS_VAL[THINKING]} of 100"; else echo "${DSMAYAINS_VAL[THINKING]}"; fi
 }
 
 show_summary() {
-  local DSMAYAINS_ctx=${DSMAYAINS_VAL[CTX_SIZE]} DSMAYAINS_note="" DSMAYAINS_vision="yes" DSMAYAINS_others
+  local DSMAYAINS_ctx=${DSMAYAINS_VAL[CTX_SIZE]} DSMAYAINS_note="" DSMAYAINS_vision="yes" DSMAYAINS_tuning="no (--no-calibrate; this run only)" DSMAYAINS_others DSMAYAINS_gpus DSMAYAINS_gpu_title="GPU"
   [[ $DSMAYAINS_ctx != 786432 ]] || DSMAYAINS_note="; not tested by the Maya project"
   [[ ${DSMAYAINS_VAL[VISION]} == yes ]] || DSMAYAINS_vision="no (text only)"
+  [[ $DSMAYAINS_CALIBRATE != yes ]] || DSMAYAINS_tuning="yes (Maya's --calibrate, the model started several times; --no-calibrate leaves it out)"
+  # One GPU a line; the layers of the model are split across several.
+  DSMAYAINS_gpus=$(gpu_lines | sed '2,$s/^/                         /')
+  [[ $(gpu_count) == 1 ]] || DSMAYAINS_gpu_title="GPUs (layers split)"
   cat <<EOF
 
 Installation settings:
   Install directory    : ${DSMAYAINS_VAL[DESTDIR]}
   Service user         : ${DSMAYAINS_VAL[USER]}
-  Model                : $DSMAYAINS_MODEL ${DSMAYAINS_VAL[QUANT]} ($(quant_field 3); download $(quant_field 4) GB)
+  Model                : $DSMAYAINS_MODEL ${DSMAYAINS_VAL[QUANT]} ($(quant_field 4); download $(quant_field 5) GB)
   Engine               : Project Maya $DSMAYAINS_MAYA_VERSION (compiled on this machine with CUDA 13)
-  GPU                  : $(gpu_label)
+  $(printf '%-21s' "$DSMAYAINS_gpu_title"): $DSMAYAINS_gpus
   Context size         : $DSMAYAINS_ctx tokens ($(ctx_label "$DSMAYAINS_ctx")$DSMAYAINS_note)
   Thinking             : $(thinking_label)
   Drafting             : ${DSMAYAINS_VAL[DRAFTING]}
   Parallel requests    : ${DSMAYAINS_VAL[PARALLEL]}
   Pictures             : $DSMAYAINS_vision
+  Tuning               : $DSMAYAINS_tuning
   Web server           : port ${DSMAYAINS_VAL[WEB_PORT]} (nginx)
   Listen on            : $(interfaces_label)
   Open ports in ufw    : $(ufw_label)
   Maya                 : 127.0.0.1:${DSMAYAINS_VAL[MAYA_PORT]}
-  API key, web page    : $(key_label "${DSMAYAINS_VAL[WEB_API_KEY]}")
-  API key, agents      : $(key_label "${DSMAYAINS_VAL[AGENT_API_KEY]}")
-  API key, management  : required (always)
+  API key              : required (web chat page, coding agents and management)
 EOF
   DSMAYAINS_others=$(exclusive_units_in_use | paste -sd, -)
   if [[ -n $DSMAYAINS_others ]]; then
@@ -767,7 +899,7 @@ existing_dir() {  # nearest existing ancestor of $1
 }
 
 preflight() {
-  local DSMAYAINS_d=${DSMAYAINS_VAL[DESTDIR]} DSMAYAINS_u=${DSMAYAINS_VAL[USER]} DSMAYAINS_unit="" DSMAYAINS_home DSMAYAINS_need DSMAYAINS_have DSMAYAINS_avail DSMAYAINS_mem DSMAYAINS_vram DSMAYAINS_driver DSMAYAINS_cap
+  local DSMAYAINS_d=${DSMAYAINS_VAL[DESTDIR]} DSMAYAINS_u=${DSMAYAINS_VAL[USER]} DSMAYAINS_unit="" DSMAYAINS_home DSMAYAINS_need DSMAYAINS_have DSMAYAINS_avail DSMAYAINS_mem DSMAYAINS_vram DSMAYAINS_driver DSMAYAINS_cap DSMAYAINS_note="" DSMAYAINS_which DSMAYAINS_ngpu
   info "Checking prerequisites"
 
   # Ports.  The web port may be held by nginx only if it was ours before; the Maya port
@@ -792,24 +924,31 @@ preflight() {
       || die "user $DSMAYAINS_u exists and its home directory is ${DSMAYAINS_home:-unset}, not $DSMAYAINS_d; choose another user name or destdir (or change it with: usermod -d $DSMAYAINS_d $DSMAYAINS_u)"
   fi
 
-  grep -qw avx2 /proc/cpuinfo || warn_continue "this CPU does not report AVX2, which Maya needs"
+  grep -qw avx2 /proc/cpuinfo || warn_continue "this CPU does not report AVX2, which this installer expects (Maya warns about such CPUs)"
 
   # GPU driver and GPU.  Drivers are never installed here.
   DSMAYAINS_driver=$(nvidia_driver_version)
   [[ -n $DSMAYAINS_driver ]] || die "nvidia-smi does not work; install the NVIDIA driver first (e.g. sudo ubuntu-drivers install), reboot and re-run"
   version_ge "$DSMAYAINS_driver" "$DSMAYAINS_NVIDIA_MIN_DRIVER" \
     || die "NVIDIA driver $DSMAYAINS_driver is too old: the engine is compiled with CUDA 13, which needs driver $DSMAYAINS_NVIDIA_MIN_DRIVER or later; update the driver (e.g. sudo ubuntu-drivers install), reboot and re-run"
+  # The compute capability: the lowest one of the selection decides.  GPUs too old for
+  # CUDA 13 are not among the usable ones; the check stays for what nvidia-smi says now.
   DSMAYAINS_cap=$(gpu_compute_cap)
-  if [[ -z $DSMAYAINS_cap ]]; then
-    warn "nvidia-smi does not report the compute capability of GPU ${DSMAYAINS_VAL[GPU]}; CUDA 13 needs $DSMAYAINS_MIN_COMPUTE_CAP or higher (RTX 20 series or newer)"
-  else
-    version_ge "$DSMAYAINS_cap" "$DSMAYAINS_MIN_COMPUTE_CAP" \
-      || die "GPU ${DSMAYAINS_VAL[GPU]} has compute capability $DSMAYAINS_cap: CUDA 13 cannot compile for less than $DSMAYAINS_MIN_COMPUTE_CAP (an RTX 20 series GPU or newer is needed)"
+  DSMAYAINS_ngpu=$(gpu_count)
+  DSMAYAINS_which=$(gpu_cap_unknown)
+  if [[ -n $DSMAYAINS_which ]]; then
+    warn "nvidia-smi does not report the compute capability of GPU $DSMAYAINS_which; CUDA 13 needs $DSMAYAINS_MIN_COMPUTE_CAP or higher (RTX 20 series or newer)"
   fi
-  info "NVIDIA driver $DSMAYAINS_driver, GPU $(gpu_label)${DSMAYAINS_cap:+, compute capability $DSMAYAINS_cap}"
+  if [[ -n $DSMAYAINS_cap ]]; then
+    DSMAYAINS_which="GPU ${DSMAYAINS_VAL[GPU]} has"
+    ((DSMAYAINS_ngpu == 1)) || DSMAYAINS_which="the lowest of the selected GPUs (${DSMAYAINS_VAL[GPU]//,/, }) has"
+    version_ge "$DSMAYAINS_cap" "$DSMAYAINS_MIN_COMPUTE_CAP" \
+      || die "$DSMAYAINS_which compute capability $DSMAYAINS_cap: CUDA 13 cannot compile for less than $DSMAYAINS_MIN_COMPUTE_CAP (GPUs of the RTX 20 series or newer are needed)"
+  fi
+  info "NVIDIA driver $DSMAYAINS_driver, $(gpu_label)${DSMAYAINS_cap:+, compute capability $DSMAYAINS_cap$( ((DSMAYAINS_ngpu == 1)) || echo " or higher")}"
 
   # Disk space: model files and the rest, minus what destdir already holds.
-  DSMAYAINS_need=$(($(quant_field 4) * 1000 * 1000 * 1000 + DSMAYAINS_EXTRA_DISK))
+  DSMAYAINS_need=$(($(quant_field 5) * 1000 * 1000 * 1000 + DSMAYAINS_EXTRA_DISK))
   DSMAYAINS_have=0
   [[ ! -d $DSMAYAINS_d ]] || DSMAYAINS_have=$(($(du -sk "$DSMAYAINS_d" 2>/dev/null | cut -f1) * 1024))
   DSMAYAINS_need=$((DSMAYAINS_need - DSMAYAINS_have))
@@ -818,15 +957,16 @@ preflight() {
     warn_continue "not enough free disk space in $(existing_dir "$DSMAYAINS_d"): $(human "$DSMAYAINS_avail") available, about $(human "$DSMAYAINS_need") more needed for ${DSMAYAINS_VAL[QUANT]}"
   fi
 
-  # Memory (MiB): RAM, and RAM plus the memory of the selected GPU against what holds the
+  # Memory (MiB): RAM, and RAM plus the memory of the selected GPUs against what holds the
   # whole model.
   DSMAYAINS_mem=$(($(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 1024))
-  DSMAYAINS_vram=$(gpu_selected "$(gpu_candidates)" | cut -f3)
+  DSMAYAINS_vram=$(gpu_selected "$(gpu_candidates)" | awk -F '\t' '{s += $3} END {print s + 0}')
   [[ $DSMAYAINS_vram =~ ^[0-9]+$ ]] || DSMAYAINS_vram=0
+  ((DSMAYAINS_ngpu == 1)) || DSMAYAINS_note=" on $DSMAYAINS_ngpu GPUs"
   if ((DSMAYAINS_mem < DSMAYAINS_MIN_RAM_GB * 1024)); then
     warn_continue "this machine has $((DSMAYAINS_mem / 1024)) GB of RAM; Maya names $DSMAYAINS_MIN_RAM_GB GB as the minimum"
-  elif ((DSMAYAINS_mem + DSMAYAINS_vram < $(quant_field 5) * 1024)); then
-    warn "this machine has $((DSMAYAINS_mem / 1024)) GB of RAM and $((DSMAYAINS_vram / 1024)) GB of GPU memory; ${DSMAYAINS_VAL[QUANT]} is held whole from about $(quant_field 5) GB. Maya will keep as many experts as fit and read the rest from the SSD, which is much slower."
+  elif ((DSMAYAINS_mem + DSMAYAINS_vram < $(quant_field 6) * 1024)); then
+    warn "this machine has $((DSMAYAINS_mem / 1024)) GB of RAM and $((DSMAYAINS_vram / 1024)) GB of GPU memory$DSMAYAINS_note; ${DSMAYAINS_VAL[QUANT]} is held whole from about $(quant_field 6) GB. Maya will keep as many experts as fit and read the rest from the SSD, which is much slower."
   fi
 }
 
@@ -890,7 +1030,12 @@ run_as() {
 
 maya_tree() { echo "${DSMAYAINS_VAL[DESTDIR]}/project-maya"; }
 
-# Maya's setup and the engine need the GPU and the RAM, so the service is stopped first.
+# maya_config [QUANT], maya_log [QUANT]: the engine configuration Maya's setup writes for a
+# quantization (default: the selected one) and the engine log beside it.
+maya_config() { echo "$(maya_tree)/$(maya_name "${1:-}").json"; }
+maya_log() { echo "$(maya_tree)/$(maya_name "${1:-}").log"; }
+
+# Maya's setup and the engine need the GPUs and the RAM, so the service is stopped first.
 stop_service() {
   service_exists "$DSMAYAINS_UNIT" || return 0
   # Always: a unit waiting for its automatic restart is neither active nor failed.
@@ -930,17 +1075,27 @@ disable_exclusive_units() {
   done
 }
 
-# Maya's speed calibration (--drafting measure) needs the GPU to itself: with more than
-# 1 GiB of its memory in use (a desktop session is enough) Maya warns, measures nothing and
-# its setup still ends with 0.  Asked before the setup, after the services were stopped;
-# setup_maya checks afterwards that the drafter was measured.
+# Maya's speed calibration (--drafting measure) and its tuning (--calibrate) need the GPUs to
+# themselves: when one of them has more memory in use than a display takes, Maya skips them
+# with a warning and still ends without an error (up to that much it measures all the same,
+# and says so).  Checked after the services were stopped and before the hours of Maya's
+# setup.  A measurement that is skipped stops the installer after Maya's setup, so that is
+# asked about here; a tuning that is skipped only leaves the engine with its own settings.
 gpu_busy_check() {
-  local DSMAYAINS_used
-  [[ ${DSMAYAINS_VAL[DRAFTING]} == measure ]] || return 0
-  DSMAYAINS_used=$(gpu_selected "$(gpu_candidates)" | cut -f4)
-  [[ $DSMAYAINS_used =~ ^[0-9]+$ ]] || return 0
-  ((DSMAYAINS_used > DSMAYAINS_GPU_BUSY_MIB)) || return 0
-  warn_continue "GPU ${DSMAYAINS_VAL[GPU]} has $DSMAYAINS_used MiB of its memory in use (a desktop session or another program?). Maya skips its speed calibration (--drafting measure) when more than $DSMAYAINS_GPU_BUSY_MIB MiB is in use; the installer then stops after Maya's setup, because the drafter was not measured. Free the GPU, or re-run with --drafting skip or --drafting on."
+  local DSMAYAINS_pci DSMAYAINS_used DSMAYAINS_busy="" DSMAYAINS_what="its speed calibration (--drafting measure)"
+  [[ ${DSMAYAINS_VAL[DRAFTING]} == measure || $DSMAYAINS_CALIBRATE == yes ]] || return 0
+  [[ $DSMAYAINS_CALIBRATE != yes ]] || DSMAYAINS_what+=" and its tuning (--calibrate)"
+  while IFS=$'\t' read -r _ DSMAYAINS_pci _ DSMAYAINS_used _; do
+    [[ $DSMAYAINS_used =~ ^[0-9]+$ ]] || continue
+    ((DSMAYAINS_used > DSMAYAINS_GPU_BUSY_MIB)) || continue
+    DSMAYAINS_busy+="${DSMAYAINS_busy:+, }GPU $DSMAYAINS_pci has $DSMAYAINS_used MiB"
+  done <<<"$(gpu_selected "$(gpu_candidates)")"
+  [[ -n $DSMAYAINS_busy ]] || return 0
+  if [[ ${DSMAYAINS_VAL[DRAFTING]} == measure ]]; then
+    warn_continue "GPU memory is in use: $DSMAYAINS_busy (a desktop session or another program?). Maya skips $DSMAYAINS_what when a GPU has more than $DSMAYAINS_GPU_BUSY_MIB MiB in use; the installer then stops after Maya's setup, because the drafter was not measured. Free the GPU, or re-run with --drafting on or skip."
+  else
+    warn "GPU memory is in use: $DSMAYAINS_busy (a desktop session or another program?). Maya skips its tuning (--calibrate) when a GPU has more than $DSMAYAINS_GPU_BUSY_MIB MiB in use, and the engine then keeps its own settings. To tune later, free the GPU and re-run the installer; --no-calibrate leaves the tuning out."
+  fi
 }
 
 wait_port_free() {  # wait_port_free PORT SECONDS
@@ -980,12 +1135,13 @@ install_maya() {
     || die "the downloaded archive is not Project Maya $DSMAYAINS_MAYA_VERSION (see $DSMAYAINS_new)"
   [[ -x $DSMAYAINS_new/maya.sh ]] || run_as "$DSMAYAINS_u" "$DSMAYAINS_d" chmod 0755 "$DSMAYAINS_new/maya.sh"
   if [[ -e $DSMAYAINS_tree ]]; then
-    # Another version, or an incomplete tree: replaced.  Its configuration is carried over
-    # so that Maya's setup keeps what it keeps from "the config before", and so are the
-    # settings a holder of the API key saved for all users in the web page.
+    # Another version, or an incomplete tree: replaced.  The configuration of the selected
+    # quantization is carried over so that Maya's setup keeps what it keeps from "the config
+    # before", and so are the settings a holder of the API key saved for all users in the
+    # web page.
     warn "replacing $DSMAYAINS_tree (version ${DSMAYAINS_have:-unknown}) with Project Maya $DSMAYAINS_MAYA_VERSION; the engine is compiled again"
     mv "$DSMAYAINS_tree" "$DSMAYAINS_old"
-    for DSMAYAINS_f in maya-ds4.json maya-ds4.shared-settings.json; do
+    for DSMAYAINS_f in "$(maya_name).json" "$(maya_name).shared-settings.json"; do
       [[ ! -f $DSMAYAINS_old/$DSMAYAINS_f || -L $DSMAYAINS_old/$DSMAYAINS_f ]] \
         || run_as "$DSMAYAINS_u" "$DSMAYAINS_d" cp -p "$DSMAYAINS_old/$DSMAYAINS_f" "$DSMAYAINS_new/$DSMAYAINS_f"
     done
@@ -996,8 +1152,9 @@ install_maya() {
 
 # Keep the API key across re-runs so that clients keep working.  maya.env is read by
 # systemd (EnvironmentFile) and may be read by the service user; it also carries Maya's
-# switches.  nginx-key.conf is included by the nginx site and defines $dsmaya_bearer.
-# shellcheck disable=SC2016
+# switches.  Maya demands the key itself; nginx does not hold it (a nginx-key.conf written
+# by an installer that let nginx add the key is removed).  A new key is generated when
+# maya.env has none: delete its MAYA_API_KEY line to replace a key.
 write_key_files() {
   local DSMAYAINS_key=""
   install -d -m 0755 "$DSMAYAINS_CONF_DIR"
@@ -1010,68 +1167,83 @@ write_key_files() {
   fi
   DSMAYAINS_API_KEY=$DSMAYAINS_key
   ( umask 077
-    printf '# Generated by install-deepseek-maya.sh; changes are overwritten on re-run.\nMAYA_API_KEY=%s\nMAYA_UPDATE_CHECK=0\nMAYA_MODEL_MANAGEMENT=0\n' "$DSMAYAINS_key" > "$DSMAYAINS_ENV_FILE.tmp"
-    printf '# Generated by install-deepseek-maya.sh; changes are overwritten on re-run.\nset $dsmaya_bearer "Bearer %s";\n' "$DSMAYAINS_key" > "$DSMAYAINS_NGINX_KEY_FILE.tmp" )
+    printf '# Generated by install-deepseek-maya.sh; changes are overwritten on re-run.\nMAYA_API_KEY=%s\nMAYA_UPDATE_CHECK=0\nMAYA_MODEL_MANAGEMENT=0\n' "$DSMAYAINS_key" > "$DSMAYAINS_ENV_FILE.tmp" )
   chown "root:${DSMAYAINS_VAL[USER]}" "$DSMAYAINS_ENV_FILE.tmp"
   chmod 0640 "$DSMAYAINS_ENV_FILE.tmp"
-  chown root:root "$DSMAYAINS_NGINX_KEY_FILE.tmp"
-  chmod 0600 "$DSMAYAINS_NGINX_KEY_FILE.tmp"
   mv -f "$DSMAYAINS_ENV_FILE.tmp" "$DSMAYAINS_ENV_FILE"
-  mv -f "$DSMAYAINS_NGINX_KEY_FILE.tmp" "$DSMAYAINS_NGINX_KEY_FILE"
+  rm -f "$DSMAYAINS_CONF_DIR/nginx-key.conf"
 }
 
 # Run Maya's setup once as the service user, without questions and without starting the
 # model: it creates .venv, fetches the llama.cpp source, compiles the engine, downloads and
-# checks the model, builds the pack and writes maya-ds4.json.  Every option below is needed:
+# checks the model, builds the pack and writes the configuration of the quantization
+# (maya-<setup id>.json).  Every option below is needed:
 #   --setup           without it a re-run with a configuration starts the server instead
 #   --port            without it the setup writes port 8080 into the configuration
+#   --gpu / --gpus    without them the setup makes its own choice of GPUs
 #   --drafting        without it the speed calibration runs (--yes measures)
 #   --download-model  without it nothing is downloaded and the setup still exits with 0
 # The exit code is therefore not trusted: the files the service needs are checked afterwards.
-# The same holds for --drafting measure: the speed calibration is skipped when the GPU is in
+# The same holds for --drafting measure: the speed calibration is skipped when a GPU is in
 # use, and a failure of it does not stop the setup either.  Maya writes the "installer" part
 # of the configuration anew on every run, so installer.speed_calibration.kept ("dspark" or
 # "none") is there only when the drafter was measured in this run; .failed has the reason
 # when the measurement broke off.  Without a measurement a new configuration runs without
 # the drafter, and one written over an earlier one keeps that one's --dspark.
-# The API key is not passed: the service reads MAYA_API_KEY from maya.env.
+# Maya's --calibrate is not passed here: its setup of this model does not tune (see
+# calibrate_maya).  The API key is not passed: the service reads MAYA_API_KEY from maya.env.
 # shellcheck disable=SC2016
 setup_maya() {
   local DSMAYAINS_d=${DSMAYAINS_VAL[DESTDIR]} DSMAYAINS_u=${DSMAYAINS_VAL[USER]} DSMAYAINS_tree DSMAYAINS_cfg DSMAYAINS_log DSMAYAINS_pack DSMAYAINS_gpu DSMAYAINS_drafting DSMAYAINS_args DSMAYAINS_got DSMAYAINS_start DSMAYAINS_rc=0 DSMAYAINS_kept DSMAYAINS_failed
   DSMAYAINS_tree=$(maya_tree)
-  DSMAYAINS_cfg="$DSMAYAINS_tree/maya-ds4.json"
+  DSMAYAINS_cfg=$(maya_config)
   DSMAYAINS_log="$DSMAYAINS_tree/maya-setup.log"
-  DSMAYAINS_pack="$DSMAYAINS_d/models/$DSMAYAINS_MODEL-GGUF/$(quant_field 2)/maya-ds4"
-  DSMAYAINS_gpu=$(gpu_index)
+  DSMAYAINS_gpu=$(gpu_indexes)
   wait_port_free "${DSMAYAINS_VAL[MAYA_PORT]}" 60 || die "TCP port ${DSMAYAINS_VAL[MAYA_PORT]} is still in use: $(ss -Hltnp "sport = :${DSMAYAINS_VAL[MAYA_PORT]}" | head -n1)"
   DSMAYAINS_drafting=${DSMAYAINS_VAL[DRAFTING]}
   [[ $DSMAYAINS_drafting != skip ]] || DSMAYAINS_drafting=off
-  DSMAYAINS_args=(--setup --yes --plain --no-start --download-model
-    --model "$DSMAYAINS_MODEL" --ds4-quant "$(quant_field 1)"
-    --gpu "$DSMAYAINS_gpu" --context "${DSMAYAINS_VAL[CTX_SIZE]}" --port "${DSMAYAINS_VAL[MAYA_PORT]}"
+  DSMAYAINS_args=(--setup --yes --plain --no-start --download-model --model "$(quant_field 1)")
+  # One GPU, or the layers of the model split across several (nvidia-smi's numbers).
+  if [[ $DSMAYAINS_gpu == *,* ]]; then
+    DSMAYAINS_args+=(--gpus "$DSMAYAINS_gpu")
+  else
+    DSMAYAINS_args+=(--gpu "$DSMAYAINS_gpu")
+  fi
+  DSMAYAINS_args+=(--context "${DSMAYAINS_VAL[CTX_SIZE]}" --port "${DSMAYAINS_VAL[MAYA_PORT]}"
     --models-dir "$DSMAYAINS_d/models" --parallel "${DSMAYAINS_VAL[PARALLEL]}"
     --drafting "$DSMAYAINS_drafting")
   [[ ${DSMAYAINS_VAL[VISION]} == yes ]] || DSMAYAINS_args+=(--no-vision)
   DSMAYAINS_args+=(--env MAYA_DS4_SLOT_KEEP=1)
   DSMAYAINS_start=$(date +%s)
   info "Running maya.sh ${DSMAYAINS_args[*]}"
-  info "This compiles the engine (10 to 30 minutes at the first installation) and downloads the model ($(quant_field 4) GB for ${DSMAYAINS_VAL[QUANT]}); it can take hours. Log: $DSMAYAINS_log"
+  info "This compiles the engine (minutes to half an hour at the first installation) and downloads the model ($(quant_field 5) GB for ${DSMAYAINS_VAL[QUANT]}); it can take hours. Log: $DSMAYAINS_log"
   # The log is written by the service user (tee), never by root inside a folder of that user.
-  run_as "$DSMAYAINS_u" "$DSMAYAINS_d" bash -o pipefail -c '"$@" 2>&1 | tee "$0"' "$DSMAYAINS_log" "$DSMAYAINS_tree/maya.sh" "${DSMAYAINS_args[@]}" </dev/null || DSMAYAINS_rc=$?
+  # ulimit: --drafting measure starts the engine here, outside the unit and its
+  # LimitMEMLOCK=infinity, and the engine pins its memory.
+  ( ulimit -l unlimited 2>/dev/null || true
+    run_as "$DSMAYAINS_u" "$DSMAYAINS_d" bash -o pipefail -c '"$@" 2>&1 | tee "$0"' "$DSMAYAINS_log" "$DSMAYAINS_tree/maya.sh" "${DSMAYAINS_args[@]}" </dev/null ) || DSMAYAINS_rc=$?
   ((DSMAYAINS_rc == 0)) || die "Maya's setup failed (exit code $DSMAYAINS_rc; see $DSMAYAINS_log); fix the problem reported above and re-run the installer (downloads are resumed)"
   # Written in this run: a configuration left by an earlier run proves nothing.
   [[ -f $DSMAYAINS_cfg && $(stat -c %Y "$DSMAYAINS_cfg") -ge $DSMAYAINS_start ]] \
     || die "Maya's setup did not write $DSMAYAINS_cfg (see $DSMAYAINS_log); it stops like this when it has not downloaded the model"
   DSMAYAINS_got=$(json_get "$DSMAYAINS_cfg" installer ds4_quant)
-  [[ $DSMAYAINS_got == "$(quant_field 1)" ]] \
-    || die "$DSMAYAINS_cfg is for the quantization '${DSMAYAINS_got:-unknown}', not '$(quant_field 1)': Maya's setup did not finish (see $DSMAYAINS_log)"
+  [[ $DSMAYAINS_got == "$(quant_field 2)" ]] \
+    || die "$DSMAYAINS_cfg is for the quantization '${DSMAYAINS_got:-unknown}', not '$(quant_field 2)': Maya's setup did not finish (see $DSMAYAINS_log)"
   [[ -x $DSMAYAINS_tree/build/maya-ds4 ]] || die "Maya's setup did not build $DSMAYAINS_tree/build/maya-ds4 (see $DSMAYAINS_log)"
-  [[ -f $DSMAYAINS_pack/ds4.txt ]] || die "Maya's setup did not build the pack $DSMAYAINS_pack (see $DSMAYAINS_log)"
+  # The GPUs the service will run on are the ones selected ("gpu": nvidia-smi's numbers).
+  DSMAYAINS_got=$(json_get "$DSMAYAINS_cfg" gpu | tr -d '[] ')
+  [[ $DSMAYAINS_got == "$DSMAYAINS_gpu" ]] \
+    || die "$DSMAYAINS_cfg runs on the GPUs '${DSMAYAINS_got:-unknown}' (nvidia-smi's numbers), not on the selected '$DSMAYAINS_gpu' (see $DSMAYAINS_log)"
+  # The pack is where the configuration says (Maya puts it in maya-ds4/ inside the folder
+  # of the quantization).
+  DSMAYAINS_pack=$(config_arg "$DSMAYAINS_cfg" --pack)
+  [[ -n $DSMAYAINS_pack && -f $DSMAYAINS_pack/ds4.txt ]] \
+    || die "Maya's setup did not build the pack ${DSMAYAINS_pack:-of ${DSMAYAINS_VAL[QUANT]}} (see $DSMAYAINS_log)"
   if [[ ${DSMAYAINS_VAL[DRAFTING]} == measure ]]; then
     DSMAYAINS_kept=$(json_get "$DSMAYAINS_cfg" installer speed_calibration kept)
     DSMAYAINS_failed=$(json_get "$DSMAYAINS_cfg" installer speed_calibration failed)
     [[ -n $DSMAYAINS_kept ]] \
-      || die "Maya's setup did not measure the drafter${DSMAYAINS_failed:+ ($DSMAYAINS_failed)}; see $DSMAYAINS_log. Maya skips the measurement when the GPU has more than $DSMAYAINS_GPU_BUSY_MIB MiB of its memory in use. Free the GPU and re-run the installer, or re-run it with --drafting skip or --drafting on (the downloads are kept)"
+      || die "Maya's setup did not measure the drafter${DSMAYAINS_failed:+ ($DSMAYAINS_failed)}; see $DSMAYAINS_log. Maya skips the measurement when a GPU has more than $DSMAYAINS_GPU_BUSY_MIB MiB of its memory in use. Free the GPUs and re-run the installer, or re-run it with --drafting skip or --drafting on (the downloads are kept)"
     if [[ $DSMAYAINS_kept == none ]]; then
       info "Speed calibration: the drafter is not faster on this machine; Maya runs without it"
     else
@@ -1080,14 +1252,53 @@ setup_maya() {
   fi
 }
 
+# Maya's tuning for this machine (--calibrate; default, --no-calibrate leaves it out): it
+# measures how the GPUs are best grouped (--tp) and how many CPU threads the engine should
+# use (--cpu-threads), each setting with a start of the model of its own, and writes the
+# faster ones into the configuration and into ~/.config/project-maya/calibration.json of
+# the service user, from where a later setup of the same machine and settings applies them.
+# Maya's setup of this model does not tune, with or without --calibrate, so this is a run of
+# its own after the setup: a start of the installed configuration with --calibrate and
+# --no-start ("only tune"), which starts no server and needs no port.  It needs the GPUs to
+# itself and never ends with an error; a tuning that was not made leaves the engine with the
+# settings of the setup, which is a warning here and not an error.  Maya's setup writes the
+# "installer" part of the configuration anew, so installer.calibration is there only when
+# this run has tuned.
+# shellcheck disable=SC2016
+calibrate_maya() {
+  local DSMAYAINS_d=${DSMAYAINS_VAL[DESTDIR]} DSMAYAINS_u=${DSMAYAINS_VAL[USER]} DSMAYAINS_tree DSMAYAINS_cfg DSMAYAINS_log DSMAYAINS_rc=0 DSMAYAINS_date DSMAYAINS_speed DSMAYAINS_tp DSMAYAINS_threads
+  [[ $DSMAYAINS_CALIBRATE == yes ]] || return 0
+  DSMAYAINS_tree=$(maya_tree)
+  DSMAYAINS_cfg=$(maya_config)
+  DSMAYAINS_log="$DSMAYAINS_tree/maya-calibrate.log"
+  info "Running maya.sh --config $DSMAYAINS_cfg --calibrate --no-start --plain"
+  info "This tunes the engine for this machine: the model is started several times (Maya names 12 to 40 minutes for one GPU, more for several). Log: $DSMAYAINS_log"
+  # ulimit: the engine is started here, outside the unit and its LimitMEMLOCK=infinity, and
+  # pins its memory.
+  ( ulimit -l unlimited 2>/dev/null || true
+    run_as "$DSMAYAINS_u" "$DSMAYAINS_d" bash -o pipefail -c '"$@" 2>&1 | tee "$0"' "$DSMAYAINS_log" "$DSMAYAINS_tree/maya.sh" --config "$DSMAYAINS_cfg" --calibrate --no-start --plain </dev/null ) || DSMAYAINS_rc=$?
+  DSMAYAINS_date=$(json_get "$DSMAYAINS_cfg" installer calibration date)
+  if ((DSMAYAINS_rc != 0)) || [[ -z $DSMAYAINS_date ]]; then
+    warn "Maya's tuning (--calibrate) did not finish$( ((DSMAYAINS_rc == 0)) || echo " (exit code $DSMAYAINS_rc)"); see $DSMAYAINS_log. The engine keeps the settings of Maya's setup. To tune, re-run the installer when the GPUs are free."
+    return 0
+  fi
+  DSMAYAINS_speed=$(json_get "$DSMAYAINS_cfg" installer calibration tok_s)
+  [[ -z $DSMAYAINS_speed ]] || DSMAYAINS_speed=" ($DSMAYAINS_speed tokens/s when measured)"
+  DSMAYAINS_tp=$(config_arg "$DSMAYAINS_cfg" --tp)
+  DSMAYAINS_threads=$(config_arg "$DSMAYAINS_cfg" --cpu-threads)
+  [[ -n $DSMAYAINS_threads ]] || DSMAYAINS_threads="left to the engine"
+  info "Tuning: --tp ${DSMAYAINS_tp:-unset}, CPU threads $DSMAYAINS_threads$DSMAYAINS_speed"
+}
+
 # Maya's setup has no option for the thinking level and writes "reasoning_effort": "high"
 # on every run, so it is set here after each setup run (a number as a JSON number).  A key
 # left in the configuration ("api_key") would take the place of the one in maya.env when
-# maya.py starts the server, so it is removed.  Done as the service user, with the service
-# stopped, through a temporary file.
+# maya.py starts the server, so it is removed.  Maya's refusal ablation ("ablate", --ablate
+# in "args") and the result of its tuning (--tp, --cpu-threads) are left as Maya wrote them.
+# Done as the service user, with the service stopped, through a temporary file.
 set_thinking() {
   local DSMAYAINS_cfg DSMAYAINS_out
-  DSMAYAINS_cfg="$(maya_tree)/maya-ds4.json"
+  DSMAYAINS_cfg=$(maya_config)
   DSMAYAINS_out=$(run_as "${DSMAYAINS_VAL[USER]}" "${DSMAYAINS_VAL[DESTDIR]}" python3 -I -c '
 import json, os, sys
 path, effort = sys.argv[1], sys.argv[2]
@@ -1107,6 +1318,30 @@ print("key-removed" if had_key else "ok")
   info "Thinking level: $(thinking_label) (reasoning_effort in $DSMAYAINS_cfg)"
 }
 
+# Each quantization has a configuration of its own, so a change of quantization leaves the
+# old one beside the new one.  The configurations of the other quantizations are removed
+# with what belongs to them (the settings before a change made in the web page, the settings
+# saved there, the start script, and the copies Maya's setup keeps of a configuration it
+# changed, maya-<name>.json.bak-<date>), each by its name; their logs stay.
+remove_other_configs() {
+  local DSMAYAINS_tree DSMAYAINS_q DSMAYAINS_n DSMAYAINS_f DSMAYAINS_found=()
+  DSMAYAINS_tree=$(maya_tree)
+  for DSMAYAINS_q in $DSMAYAINS_QUANTS; do
+    [[ $DSMAYAINS_q != "${DSMAYAINS_VAL[QUANT]}" ]] || continue
+    DSMAYAINS_n=$(maya_name "$DSMAYAINS_q")
+    for DSMAYAINS_f in "$DSMAYAINS_n.json" "$DSMAYAINS_n.json.prev" "$DSMAYAINS_n.shared-settings.json" "run-$DSMAYAINS_n.sh"; do
+      [[ ! -e $DSMAYAINS_tree/$DSMAYAINS_f && ! -L $DSMAYAINS_tree/$DSMAYAINS_f ]] || DSMAYAINS_found+=("$DSMAYAINS_tree/$DSMAYAINS_f")
+    done
+    for DSMAYAINS_f in "$DSMAYAINS_tree/$DSMAYAINS_n.json.bak-"*; do
+      [[ ! -e $DSMAYAINS_f && ! -L $DSMAYAINS_f ]] || DSMAYAINS_found+=("$DSMAYAINS_f")
+    done
+  done
+  ((${#DSMAYAINS_found[@]} > 0)) || return 0
+  info "Removing the configurations of other quantizations: ${DSMAYAINS_found[*]##*/}"
+  run_as "${DSMAYAINS_VAL[USER]}" "${DSMAYAINS_VAL[DESTDIR]}" rm -f -- "${DSMAYAINS_found[@]}" </dev/null \
+    || die "cannot remove the configurations of other quantizations in $DSMAYAINS_tree"
+}
+
 write_unit() {
   local DSMAYAINS_u=${DSMAYAINS_VAL[USER]} DSMAYAINS_d=${DSMAYAINS_VAL[DESTDIR]} DSMAYAINS_tree DSMAYAINS_groups="" DSMAYAINS_g
   DSMAYAINS_tree=$(maya_tree)
@@ -1115,7 +1350,7 @@ write_unit() {
   done
   info "Writing the systemd unit"
   # KillMode=mixed: only maya.py gets SIGTERM; it stops its server and its engine in turn
-  # (up to about 150 s; the engine saves its conversations and frees the GPU).
+  # (up to about 150 s; the engine saves its conversations and frees the GPUs).
   # After= the plamo-3-translate services: Maya pins nearly all RAM that is free at its
   # start, so they come first.  The llama unit of plamo-3-translate stays "activating" until
   # its model is loaded, and a start of this unit waits for that.  Conflicts= glm-maya and
@@ -1125,7 +1360,7 @@ write_unit() {
   cat > "$DSMAYAINS_UNIT_DIR/$DSMAYAINS_UNIT" <<EOF
 # Generated by install-deepseek-maya.sh; changes are overwritten on re-run.
 [Unit]
-Description=DeepSeek-V4.1-Flash-1017 on Project Maya (maya.sh)
+Description=$DSMAYAINS_MODEL on Project Maya (maya.sh)
 After=network-online.target $DSMAYAINS_PLAMO_UNITS
 Wants=network-online.target
 Conflicts=$DSMAYAINS_EXCLUSIVE_UNITS
@@ -1140,7 +1375,7 @@ Environment=HOME=$DSMAYAINS_d
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=LANG=C.UTF-8
 EnvironmentFile=$DSMAYAINS_ENV_FILE
-ExecStart=$DSMAYAINS_tree/maya.sh --config $DSMAYAINS_tree/maya-ds4.json --port ${DSMAYAINS_VAL[MAYA_PORT]} --plain
+ExecStart=$DSMAYAINS_tree/maya.sh --config $(maya_config) --port ${DSMAYAINS_VAL[MAYA_PORT]} --plain
 Restart=on-failure
 RestartSec=30
 TimeoutStartSec=infinity
@@ -1156,11 +1391,12 @@ EOF
   chmod 0644 "$DSMAYAINS_UNIT_DIR/$DSMAYAINS_UNIT"
 }
 
-# Maya appends to the engine log for ever; rotate it in place.
+# Maya appends to the engine log for ever; rotate it in place.  Only the log of the selected
+# quantization, by its name: maya-*.log would also match maya-setup.log.
 write_logrotate() {
   cat > "$DSMAYAINS_LOGROTATE_FILE" <<EOF
 # Generated by install-deepseek-maya.sh; changes are overwritten on re-run.
-$(maya_tree)/maya-ds4.log {
+$(maya_log) {
     su ${DSMAYAINS_VAL[USER]} ${DSMAYAINS_VAL[USER]}
     weekly
     rotate 4
@@ -1174,46 +1410,16 @@ EOF
   chmod 0644 "$DSMAYAINS_LOGROTATE_FILE"
 }
 
-# nginx_location PATH MODE [prefix]: print a location for an exact path, or with "prefix"
-# for everything below PATH (which then ends with a slash).  MODE: add (nginx adds the API
-# key), get (nginx adds it to GET requests only), chat (per request, see nginx_site) or
-# pass (the client's own headers).  The URI in proxy_pass makes Maya see exactly the
-# (normalized) path nginx matched.
-# shellcheck disable=SC2016
-nginx_location() {
-  local DSMAYAINS_auth="" DSMAYAINS_up="http://127.0.0.1:${DSMAYAINS_VAL[MAYA_PORT]}" DSMAYAINS_match="= "
-  [[ ${3:-} != prefix ]] || DSMAYAINS_match=""
-  case $2 in
-    add) DSMAYAINS_auth='        proxy_set_header Authorization $dsmaya_bearer;
-        proxy_set_header X-Api-Key "";' ;;
-    get) DSMAYAINS_auth='        proxy_set_header Authorization $dsmaya_get_auth;
-        proxy_set_header X-Api-Key $dsmaya_get_xkey;' ;;
-    chat) DSMAYAINS_auth='        proxy_set_header Authorization $dsmaya_chat_auth;
-        proxy_set_header X-Api-Key $dsmaya_chat_xkey;' ;;
-  esac
-  if [[ -z $DSMAYAINS_auth ]]; then
-    printf '    location %s%s {\n        proxy_pass %s%s;\n    }\n' "$DSMAYAINS_match" "$1" "$DSMAYAINS_up" "$1"
-  else
-    # proxy_set_header is inherited only as a whole, so the server-level ones are repeated.
-    printf '    location %s%s {\n        proxy_pass %s%s;\n        proxy_set_header Host $http_host;\n        proxy_set_header X-Forwarded-Proto $scheme;\n%s\n    }\n' \
-      "$DSMAYAINS_match" "$1" "$DSMAYAINS_up" "$1" "$DSMAYAINS_auth"
-  fi
-}
-
-# Print the nginx site.  Maya always has an API key; nginx adds it to the requests that
-# may be made without one:
-#   web page (/metrics, /attach, ...; GET of /settings, /mcp, ...)   unless --web-api-key
-#   agents (/v1/messages, /v1/responses, /v1/models, ...)            unless --agent-api-key
-#   /v1/chat/completions (used by both)      by both settings; when they differ, a request
-#       counts as the web page's if the browser says so: Sec-Fetch-Site: same-origin, or
-#       (browsers send Sec-Fetch-* only to HTTPS and localhost) an Origin equal to the Host.
-#       Other clients can forge these headers.
-# Everything else, including all management requests (POST of /settings, /api/context,
-# ...), is passed on with the client's own headers, so Maya demands the key there.  Unknown
-# paths therefore fail safe.
+# Print the nginx site.  Maya always has an API key and demands it itself for everything but
+# its web page (/, /web/, /fonts/) and /health, from the page and from agents alike, so every
+# request is passed on with the client's own headers and nginx never holds the key.
+# One request is refused here: a change of Maya's port (any method but GET on /api/port).
+# A holder of the key could make it through the page, and Maya would then move away from the
+# port this site and the unit name until the installer is run again.  Maya drops slashes at
+# the end of a path before it compares it, hence the pattern; nginx matches the normalized
+# path (decoded, without "..", doubled slashes merged).
 nginx_site() {
-  local DSMAYAINS_port=${DSMAYAINS_VAL[WEB_PORT]} DSMAYAINS_web=${DSMAYAINS_VAL[WEB_API_KEY]} DSMAYAINS_agent=${DSMAYAINS_VAL[AGENT_API_KEY]}
-  local DSMAYAINS_listen DSMAYAINS_a DSMAYAINS_web_mode=add DSMAYAINS_get_mode=get DSMAYAINS_agent_mode=add DSMAYAINS_chat_mode DSMAYAINS_page DSMAYAINS_p
+  local DSMAYAINS_port=${DSMAYAINS_VAL[WEB_PORT]} DSMAYAINS_listen DSMAYAINS_a
   if [[ ${DSMAYAINS_VAL[INTERFACES]} == all ]]; then
     DSMAYAINS_listen="    listen $DSMAYAINS_port;"
     [[ ! -e /proc/net/if_inet6 ]] || DSMAYAINS_listen+=$'\n'"    listen [::]:$DSMAYAINS_port;"
@@ -1226,49 +1432,9 @@ nginx_site() {
       else DSMAYAINS_listen+=$'\n'"    listen $DSMAYAINS_a:$DSMAYAINS_port;"; fi
     done <<<"$(listen_addresses)"
   fi
-  if [[ $DSMAYAINS_web == yes ]]; then DSMAYAINS_web_mode=pass; DSMAYAINS_get_mode=pass; fi
-  [[ $DSMAYAINS_agent != yes ]] || DSMAYAINS_agent_mode=pass
-  if [[ $DSMAYAINS_web == "$DSMAYAINS_agent" ]]; then DSMAYAINS_chat_mode=$DSMAYAINS_web_mode; else DSMAYAINS_chat_mode=chat; fi
-
-  echo "# Generated by install-deepseek-maya.sh; changes are overwritten on re-run."
-  echo "# API key: web page $(key_label "$DSMAYAINS_web"), agents $(key_label "$DSMAYAINS_agent"), management always required."
-  if [[ $DSMAYAINS_get_mode == get ]]; then
-    # The paths the web page only reads: the key is added to GET, any other method keeps
-    # the client's own headers (changing a setting is a management request).
-    cat <<EOF
-
-map \$request_method \$dsmaya_get_auth {
-    default \$http_authorization;
-    GET \$dsmaya_bearer;
-}
-map \$request_method \$dsmaya_get_xkey {
-    default \$http_x_api_key;
-    GET "";
-}
-EOF
-  fi
-  if [[ $DSMAYAINS_chat_mode == chat ]]; then
-    # 1 = the request comes from the web page; the key is added for that side only.
-    DSMAYAINS_page=1
-    [[ $DSMAYAINS_web != yes ]] || DSMAYAINS_page=0
-    cat <<EOF
-
-map "\$http_sec_fetch_site|\$http_origin|\$http_host" \$dsmaya_from_page {
-    default 0;
-    "~^same-origin\\|" 1;
-    "~^\\|https?://([^|]+)\\|\\1\$" 1;
-}
-map \$dsmaya_from_page \$dsmaya_chat_auth {
-    default \$http_authorization;
-    $DSMAYAINS_page \$dsmaya_bearer;
-}
-map \$dsmaya_from_page \$dsmaya_chat_xkey {
-    default \$http_x_api_key;
-    $DSMAYAINS_page "";
-}
-EOF
-  fi
   cat <<EOF
+# Generated by install-deepseek-maya.sh; changes are overwritten on re-run.
+# The API key is demanded by Maya itself, for everything but its web page and /health.
 
 server {
 $DSMAYAINS_listen
@@ -1284,32 +1450,20 @@ $DSMAYAINS_listen
     proxy_set_header Host \$http_host;
     proxy_set_header X-Forwarded-Proto \$scheme;
 
-    # Defines \$dsmaya_bearer ("Bearer <API key>"); readable by root only.
-    include $DSMAYAINS_NGINX_KEY_FILE;
-
-    # The web page (/, /web/, /fonts/), /health and everything not listed below, with the
-    # client's own headers: Maya demands the key for all of it but the page and /health.
     location / {
         proxy_pass http://127.0.0.1:${DSMAYAINS_VAL[MAYA_PORT]};
     }
 
-    # What the web page needs for chatting.
+    # Maya's port is set by the installer: changing it through the page is refused (reading
+    # it is not).
+    location ~ ^/api/port/*\$ {
+        limit_except GET {
+            deny all;
+        }
+        proxy_pass http://127.0.0.1:${DSMAYAINS_VAL[MAYA_PORT]};
+    }
+}
 EOF
-  for DSMAYAINS_p in /metrics /attach /pdf /api/tokens /v1/strata/stream /v1/strata/cancel; do
-    nginx_location "$DSMAYAINS_p" "$DSMAYAINS_web_mode"
-  done
-  printf '\n    # Read by the web page (GET); changing them (POST) is a management request.\n'
-  for DSMAYAINS_p in /settings /mcp /api/context /api/thinking-budget /api/turbo /api/savings /api/update; do
-    nginx_location "$DSMAYAINS_p" "$DSMAYAINS_get_mode"
-  done
-  printf '\n    # Used by the web page and by agents.\n'
-  nginx_location /v1/chat/completions "$DSMAYAINS_chat_mode"
-  printf '\n    # Used by agents.\n'
-  for DSMAYAINS_p in /v1/messages /v1/responses /v1/models /models /props /tokenize /detokenize; do
-    nginx_location "$DSMAYAINS_p" "$DSMAYAINS_agent_mode"
-  done
-  nginx_location /v1/responses/ "$DSMAYAINS_agent_mode" prefix
-  echo "}"
 }
 
 write_nginx() {
@@ -1505,7 +1659,7 @@ wait_health() {
     if [[ $(systemctl show -p ActiveState --value "$DSMAYAINS_UNIT") != active ||
           $(systemctl show -p NRestarts --value "$DSMAYAINS_UNIT") != 0 ]]; then
       journalctl -u "$DSMAYAINS_UNIT" -n 40 --no-pager >&2 || true
-      die "Maya is not running (see journalctl -u $DSMAYAINS_UNIT and $(maya_tree)/maya-ds4.log)"
+      die "Maya is not running (see journalctl -u $DSMAYAINS_UNIT and $(maya_log))"
     fi
     if ((SECONDS - DSMAYAINS_start > DSMAYAINS_HEALTH_TIMEOUT)); then
       journalctl -u "$DSMAYAINS_UNIT" -n 40 --no-pager >&2 || true
@@ -1530,7 +1684,7 @@ expect_code() {
 
 # The thinking level a request gets when it names none is the configuration's (shown by
 # /health), unless a holder of the API key saved one for all users in the settings of the
-# web page: Maya keeps that beside the configuration (maya-ds4.shared-settings.json), lets it
+# web page: Maya keeps that beside the configuration (maya-<name>.shared-settings.json), lets it
 # take the place of the configuration's, and reports it in GET /settings ("defaults"), not
 # in /health.  It was saved on purpose and the file holds other settings too, so it is left
 # alone and only reported.  Maya stores a word (none, auto, low, ... max), never a number;
@@ -1552,12 +1706,12 @@ check_thinking() {  # check_thinking BASE-URL AUTH-HEADER
   fi
   DSMAYAINS_shared=$(json_get - defaults reasoning_effort <<<"$DSMAYAINS_out")
   if [[ -n $DSMAYAINS_shared && $(thinking_word "$DSMAYAINS_shared") != "$(thinking_word "${DSMAYAINS_VAL[THINKING]}")" ]]; then
-    warn "the thinking level '$DSMAYAINS_shared' was saved in the settings of the web page and takes the place of --thinking ${DSMAYAINS_VAL[THINKING]} for requests that name none; clear it in the page's settings (with the API key), or delete $(maya_tree)/maya-ds4.shared-settings.json and restart $DSMAYAINS_UNIT"
+    warn "the thinking level '$DSMAYAINS_shared' was saved in the settings of the web page and takes the place of --thinking ${DSMAYAINS_VAL[THINKING]} for requests that name none; clear it in the page's settings (with the API key), or delete $(maya_tree)/$(maya_name).shared-settings.json and restart $DSMAYAINS_UNIT"
   fi
 }
 
 smoke_test() {
-  local DSMAYAINS_base="http://127.0.0.1:${DSMAYAINS_VAL[WEB_PORT]}" DSMAYAINS_auth DSMAYAINS_want DSMAYAINS_out DSMAYAINS_code DSMAYAINS_ctx
+  local DSMAYAINS_base="http://127.0.0.1:${DSMAYAINS_VAL[WEB_PORT]}" DSMAYAINS_auth DSMAYAINS_out DSMAYAINS_code DSMAYAINS_ctx
   wait_health
   DSMAYAINS_auth="Authorization: Bearer $DSMAYAINS_API_KEY"
   info "Testing through the web server (port ${DSMAYAINS_VAL[WEB_PORT]})"
@@ -1565,18 +1719,21 @@ smoke_test() {
   expect_code "web page" 200 "$DSMAYAINS_base/"
   expect_code "management path /status without the API key is refused" 401 "$DSMAYAINS_base/status"
   expect_code "management path /status with the API key" 200 "$DSMAYAINS_base/status" -H "$DSMAYAINS_auth"
-  DSMAYAINS_want=200; [[ ${DSMAYAINS_VAL[WEB_API_KEY]} != yes ]] || DSMAYAINS_want=401
-  expect_code "/metrics without the API key (web page: $(key_label "${DSMAYAINS_VAL[WEB_API_KEY]}"))" "$DSMAYAINS_want" "$DSMAYAINS_base/metrics"
-  DSMAYAINS_want=200; [[ ${DSMAYAINS_VAL[AGENT_API_KEY]} != yes ]] || DSMAYAINS_want=401
-  expect_code "/v1/models without the API key (agents: $(key_label "${DSMAYAINS_VAL[AGENT_API_KEY]}"))" "$DSMAYAINS_want" "$DSMAYAINS_base/v1/models"
+  expect_code "/metrics (web page) without the API key is refused" 401 "$DSMAYAINS_base/metrics"
+  expect_code "/v1/models (agents) without the API key is refused" 401 "$DSMAYAINS_base/v1/models"
+  expect_code "/v1/chat/completions without the API key is refused" 401 "$DSMAYAINS_base/v1/chat/completions" \
+    -H 'Content-Type: application/json' -d '{}'
+  # The body names no port: should the request reach Maya after all, Maya refuses it (400).
+  expect_code "a change of Maya's port is refused by the web server, also with the API key" 403 "$DSMAYAINS_base/api/port" \
+    -H "$DSMAYAINS_auth" -H 'Content-Type: application/json' -d '{}'
   DSMAYAINS_out=$(curl -s --fail --max-time 20 -H "$DSMAYAINS_auth" "$DSMAYAINS_base/v1/models") || die "test failed: /v1/models with the API key"
   DSMAYAINS_ctx=$(json_get - data 0 context_length <<<"$DSMAYAINS_out")
   [[ $DSMAYAINS_ctx == "${DSMAYAINS_VAL[CTX_SIZE]}" ]] \
     || die "test failed: /v1/models reports the context size ${DSMAYAINS_ctx:-none}, expected ${DSMAYAINS_VAL[CTX_SIZE]}"
   info "Test passed: /v1/models reports the context size $DSMAYAINS_ctx"
-  info "Requesting a short chat completion"
+  info "Requesting a short chat completion with the API key"
   DSMAYAINS_out=$(curl -s -w '\n%{http_code}' --max-time 900 -H 'Content-Type: application/json' -H "$DSMAYAINS_auth" \
-    -d "{\"model\": \"${DSMAYAINS_MODEL_ID:-$DSMAYAINS_MODEL}\", \"messages\": [{\"role\": \"user\", \"content\": \"Say hello.\"}], \"max_tokens\": 32}" \
+    -d "{\"model\": \"${DSMAYAINS_MODEL_ID:-$DSMAYAINS_MODEL_NAME}\", \"messages\": [{\"role\": \"user\", \"content\": \"Say hello.\"}], \"max_tokens\": 32}" \
     "$DSMAYAINS_base/v1/chat/completions") || die "cannot connect to the web server on port ${DSMAYAINS_VAL[WEB_PORT]}"
   DSMAYAINS_code=${DSMAYAINS_out##*$'\n'}; DSMAYAINS_out=${DSMAYAINS_out%$'\n'*}
   [[ $DSMAYAINS_code == 200 ]] || die "chat completion test failed (HTTP $DSMAYAINS_code): ${DSMAYAINS_out:0:500}"
@@ -1584,17 +1741,19 @@ smoke_test() {
   check_thinking "$DSMAYAINS_base" "$DSMAYAINS_auth"
 }
 
-# Offer to delete the model files of other quantizations: only their own folders under
-# models/DeepSeek-V4.1-Flash-1017-GGUF/.  What the quantizations share (dspark/, vision/,
-# Engram-*/) is kept; shared files are hard links, so deleting one folder does not break
-# another.  A folder that a symbolic link elsewhere points into is kept.  Asked only
-# interactively: --yes does not delete downloads.
+# Offer to delete the model files of other quantizations: only their own folders,
+# models/DeepSeek-V4.1-Flash-1214-Maya-GGUF/<Maya's> and
+# models/DeepSeek-V4.1-Flash-1214-GGUF/<Unsloth's>.  What the quantizations share (dspark/,
+# vision/, Engram-Q6_K/ beside those folders, refusal-directions/) is kept; shared files are
+# hard links, so deleting one folder does not break another.  A folder that a symbolic link
+# elsewhere under models/ points into is kept.  Asked only interactively: --yes does not
+# delete downloads.
 cleanup_old_models() {
-  local DSMAYAINS_base="${DSMAYAINS_VAL[DESTDIR]}/models/$DSMAYAINS_MODEL-GGUF" DSMAYAINS_q DSMAYAINS_dir
+  local DSMAYAINS_base="${DSMAYAINS_VAL[DESTDIR]}/models" DSMAYAINS_q DSMAYAINS_dir
   [[ $DSMAYAINS_INTERACTIVE == yes ]] || return 0
   for DSMAYAINS_q in $DSMAYAINS_QUANTS; do
     [[ $DSMAYAINS_q != "${DSMAYAINS_VAL[QUANT]}" ]] || continue
-    DSMAYAINS_dir="$DSMAYAINS_base/$(quant_field 2 "$DSMAYAINS_q")"
+    DSMAYAINS_dir="$DSMAYAINS_base/$(quant_field 3 "$DSMAYAINS_q")"
     [[ -d $DSMAYAINS_dir && ! -L $DSMAYAINS_dir ]] || continue
     if [[ -n $(find "$DSMAYAINS_base" -path "$DSMAYAINS_dir" -prune -o -type l -lname "$DSMAYAINS_dir/*" -print -quit 2>/dev/null) ]]; then
       warn "the model files of $DSMAYAINS_q in $DSMAYAINS_dir are used by another folder through symbolic links; not offered for deletion"
@@ -1620,21 +1779,18 @@ $DSMAYAINS_MODEL (${DSMAYAINS_VAL[QUANT]}) with Project Maya $DSMAYAINS_MAYA_VER
   OpenAI API      : http://$DSMAYAINS_host/v1     (/v1/chat/completions, /v1/responses, /v1/models)
   Anthropic API   : http://$DSMAYAINS_host        (/v1/messages)
   Model name      : ${DSMAYAINS_MODEL_ID:-see /v1/models}
+  GPUs            : $(gpu_label)
   Context         : ${DSMAYAINS_N_CTX:-${DSMAYAINS_VAL[CTX_SIZE]}} tokens
   Thinking        : $(thinking_label) (when a request names no level)
   Services        : $DSMAYAINS_UNIT, nginx.service
   Logs            : journalctl -u $DSMAYAINS_UNIT
-                    $(maya_tree)/maya-ds4.log
+                    $(maya_log)
   Settings        : $DSMAYAINS_CONF_FILE
-  API key         : web page $(key_label "${DSMAYAINS_VAL[WEB_API_KEY]}"), agents $(key_label "${DSMAYAINS_VAL[AGENT_API_KEY]}"), management always required
+  API key         : required for the web chat page, coding agents and management
                     sudo sed -n 's/^MAYA_API_KEY=//p' $DSMAYAINS_ENV_FILE
+                    (web page: enter it under Settings > Connect your tools, once
+                    in each browser; coding agents: give it as their API key)
 EOF
-  if [[ ${DSMAYAINS_VAL[AGENT_API_KEY]} != yes ]]; then
-    echo "                    (agents that insist on an API key can be given any non-empty string)"
-  fi
-  if [[ ${DSMAYAINS_VAL[WEB_API_KEY]} == yes ]]; then
-    echo "                    (enter the key in the settings of the web page)"
-  fi
   echo
 }
 
@@ -1658,7 +1814,9 @@ do_install() {
   install_maya
   write_key_files
   setup_maya
+  calibrate_maya
   set_thinking
+  remove_other_configs
   write_unit
   write_logrotate
   write_nginx
