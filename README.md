@@ -339,7 +339,15 @@ Run on real hardware (2026-12-31, by the user; AMD Ryzen 9 7950X, 192 GB DDR5-56
 - A re-run of the installer with the same settings went through.
 - Speed: just under 20 tokens/s while answering, as the server's lines in `systemctl status deepseek-maya` show. glm-maya-installer-for-resolute with `Maya-M-Derisked` gave about the same on the same machine.
 - While it answers, the engine keeps one thread busy on each physical core and leaves the second threads of the cores alone, as its source says.
-- 2027-01-01, on the same machine: a re-installation with `--multi-gpu tp` and `--no-vision` went through. The tuning kept tensor parallel, and the web chat then answered at about 25 tokens/s, against just under 20 before (with the layer split and with picture input); the difference can be felt. The tuning's figures for the two groupings, and so the speed of reading long prompts with each, were not recorded here.
+- 2027-01-01, on the same machine: a re-installation with `--multi-gpu tp` and `--no-vision` went through. The tuning kept tensor parallel, and the web chat then answered at about 25 tokens/s, against just under 20 before (with the layer split and with picture input); the difference can be felt.
+- The tuning of that run, from `maya-calibrate.log` (Maya's own measurement: short questions with thinking off, and one prompt of 16,245 tokens):
+
+  | Grouping | Groups the engine formed | Answering | Reading the long prompt |
+  |---|---|---:|---:|
+  | `--tp 2` (tensor parallel) | 2/2 | 19.5 tokens/s | 639 tokens/s |
+  | `--tp 1` (layer split) | 1/1 | 17.0 tokens/s | 467 tokens/s |
+
+  So on this machine tensor parallel is faster in both, by about 15% in answering and 37% in reading, and the engine does form the group of two GPUs with the settings the installer writes. With 12 CPU threads in place of the engine's own 16 answering stayed at 19.5 tokens/s, so the engine's own number was kept. Maya announced 18 to 50 minutes for this tuning (three starts of the model).
 
 Checked on the development machine (2026-12-31, before that run), without root and without a GPU, by sourcing the installer into test scripts:
 
@@ -362,9 +370,9 @@ Still to be done on real hardware:
 - ufw: the question, the rules that are added and removed
 - The GPUs selected by PCI address are the ones Maya loads (compare the memory in use per GPU in `nvidia-smi`); a selection of one GPU of two
 - `--no-vision` (the service ran with it): how much RAM and GPU memory it leaves free, and on a new installation that Maya's setup downloads no vision tower
-- `--multi-gpu tp` (run once, kept by the tuning) and `split`: what the tuning measures for both (`installer.calibration.tp_sweep` as the installer reads it), in particular the speed of reading long prompts with each, a case in which the tuning takes the layer split, and that a re-run that changes the choice back changes the configuration
+- `--multi-gpu tp` on other machines (see above for the one it was run on), a case in which the tuning takes the layer split, the installer's own lines about the groupings (`installer.calibration.tp_sweep` as it reads it) and its warning, and that a re-run that changes the choice back changes the configuration
 - That the files are where the installer expects them for the offer to delete (`models/DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-S`, and `models/DeepSeek-V4.1-Flash-1214-GGUF/<name>` for Unsloth's)
-- The tuning: the time it takes, what it writes (`--tp` and `--cpu-threads` in the configuration, `installer.calibration` with `date` and `tok_s`, `calibration.json` in `<destdir>/.config/project-maya/`), that a run with `--no-calibrate` keeps the result, and what Maya does with 1 to 1.5 GiB of GPU memory in use (it should tune and say so) and with more (it should skip, and the installer warn)
+- The tuning on one GPU: the time it takes (with two GPUs Maya announced 18 to 50 minutes), what it writes (`--tp` and `--cpu-threads` in the configuration, `installer.calibration` with `date` and `tok_s`, `calibration.json` in `<destdir>/.config/project-maya/`), that a run with `--no-calibrate` keeps the result, and what Maya does with 1 to 1.5 GiB of GPU memory in use (it should tune and say so) and with more (it should skip, and the installer warn)
 - One of Unsloth's quantizations (`UD-Q4_K_XL` or `UD-Q8_K_XL`): Maya's setup takes it by its setup id, leaves out Unsloth's own table file and uses Maya's tables
 - The refusal direction: whether Maya's repository has the file for this model, that the configuration then has `"ablate"` and `--ablate ... --ablate-default off`, that answers are unchanged without `"ablate": true`, and that the installer's rewriting of `reasoning_effort` leaves it in place
 - The service starts with the other three context sizes, in particular 786432 (768K), which is not one of Maya's own, and `/v1/models` reports it
