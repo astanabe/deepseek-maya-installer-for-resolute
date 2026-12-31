@@ -4,7 +4,7 @@ DeepSeek-V4.1-Flash-1214 installer script for Ubuntu 26.04 LTS Resolute Raccoon 
 
 The installer sets up Project Maya v1.2.48 and DeepSeek-V4.1-Flash-1214 as a systemd service behind nginx, for web browsers (PC and smartphone) and coding agents on an intranet. Compiling the engine, downloading the model and writing the engine configuration are left to Maya's own setup (`maya.sh`); this installer adds the CUDA toolkit and the other apt packages, the service user, the systemd unit, the nginx site, ufw rules, the selection of GPUs and network interfaces, and an uninstaller.
 
-> **Status**: the installer `install-deepseek-maya.sh` has been run on one real machine (2026-12-31; two GPUs, `Maya-S`): an installation and a re-run went through, and the web chat works. Much is still untried, among it coding agents, `--uninstall`, the other quantizations and `--drafting measure`. What was seen there, what was checked on the development machine and what remains to be checked is listed under [Verification](#verification).
+> **Status**: the installer `install-deepseek-maya.sh` has been run on one real machine (2026-12-31; two GPUs, `Maya-S`, a context of 1M): an installation and a re-run went through, and the web chat works. Much is still untried, among it coding agents, `--uninstall`, the other quantizations and `--drafting measure`. What was seen there, what was checked on the development machine and what remains to be checked is listed under [Verification](#verification).
 
 ## Prerequisites
 
@@ -314,8 +314,8 @@ The development machine has no supported GPU, so the installer cannot be run as 
 
 Run on real hardware (2026-12-31, by the user; AMD Ryzen 9 7950X, 192 GB DDR5-5600, 2 x NVIDIA GeForce RTX 3060 12 GB; reported in words, no logs were kept here):
 
-- An installation of `Maya-S` with `--drafting skip` on both GPUs and with the tuning ran to its end. Some of the other settings were not the defaults; which ones was not recorded.
-- It follows that on this machine the engine builds, that Maya's setup runs without questions with the options the installer gives it (`--model deepseek-1214-maya-s`, `--gpus N,M`) and writes the configuration, the GPUs and the pack as the installer checks them, that the service starts under the unit, and that the installer's own tests at the end pass (the installer stops at the first one that fails): `/health`, 401 without the API key and 200 with it, the refused change of Maya's port, the context size in `/v1/models`, a chat completion.
+- An installation of `Maya-S` with a context of 1M (`--ctx-size 1048576`) and `--drafting skip` on both GPUs and with the tuning ran to its end. The other settings were the defaults.
+- It follows that on this machine the engine builds, that Maya's setup runs without questions with the options the installer gives it (`--model deepseek-1214-maya-s`, `--gpus N,M`) and writes the configuration, the GPUs and the pack as the installer checks them, that the service starts under the unit, and that the installer's own tests at the end pass (the installer stops at the first one that fails): `/health`, 401 without the API key and 200 with it, the refused change of Maya's port, the context size of 1048576 in `/v1/models`, a chat completion.
 - The tuning ran and finished, and the installer reported its result.
 - Maya downloaded the DSpark drafter although `--drafting skip` was given, as described under [Quantization](#quantization).
 - The download of the model ran at about 33 MB/s on a line of 1 Gbps or more; the limit was probably somewhere on the route (from the development machine one connection to the same file gave about 79 MB/s).
@@ -347,7 +347,7 @@ Still to be done on real hardware:
 - The tuning: the time it takes, what it writes (`--tp` and `--cpu-threads` in the configuration, `installer.calibration` with `date` and `tok_s`, `calibration.json` in `<destdir>/.config/project-maya/`), that a run with `--no-calibrate` keeps the result, and what Maya does with 1 to 1.5 GiB of GPU memory in use (it should tune and say so) and with more (it should skip, and the installer warn)
 - One of Unsloth's quantizations (`UD-Q4_K_XL` or `UD-Q8_K_XL`): Maya's setup takes it by its setup id, leaves out Unsloth's own table file and uses Maya's tables
 - The refusal direction: whether Maya's repository has the file for this model, that the configuration then has `"ablate"` and `--ablate ... --ablate-default off`, that answers are unchanged without `"ablate": true`, and that the installer's rewriting of `reasoning_effort` leaves it in place
-- The service starts with each of the four context sizes, in particular 786432 (768K) and 1048576 (1M), and `/v1/models` reports it
+- The service starts with the other three context sizes, in particular 786432 (768K), which is not one of Maya's own, and `/v1/models` reports it
 - `MAYA_API_KEY`, `MAYA_MODEL_MANAGEMENT=0` and `MAYA_UPDATE_CHECK=0` from the unit's `EnvironmentFile` are what the server enforces; with the key, the Models page cannot delete the installed model, as read in the source (see [Engine](#engine))
 - Each `--thinking` value is accepted at start (Maya stops the start for a value it does not take), and a number such as `42` works
 - A thinking level saved in the settings of the web page is written to `maya-<name>.shared-settings.json`, is reported by `GET /settings` (`defaults.reasoning_effort`) and makes the installer warn at the end of a re-run; after clearing it in the page the warning is gone
@@ -360,4 +360,4 @@ Still to be done on real hardware:
 - `systemctl stop` and `restart` timings
 - With glm-maya-installer-for-resolute and qwen-strata-installer-for-resolute installed: installing any one of the three stops and disables the other two, `systemctl start` of one stops the one that is running, and only the enabled one starts at boot
 - Side by side with plamo-3-translate-installer-for-resolute, each on its own GPU, and after a reboot Maya started only when the llama-server of plamo-3-translate has loaded its model (`systemd-analyze critical-chain deepseek-maya.service`, journal timestamps)
-- Speed measured with Maya's own tools (`maya.sh --bench`, `tools/agent_bench.py`), at the four context sizes, with and without the tuning, and whether `--drafting measure` keeps the drafter and what it gains
+- Speed measured with Maya's own tools (`maya.sh --bench`, `tools/agent_bench.py`), at the other context sizes, with and without the tuning, and whether `--drafting measure` keeps the drafter and what it gains
