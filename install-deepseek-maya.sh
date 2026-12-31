@@ -83,14 +83,22 @@ readonly DSMAYAINS_MIN_RAM_GB=32
 readonly DSMAYAINS_CTX_SIZES="262144 524288 786432 1048576"
 readonly DSMAYAINS_THINKING_LEVELS="none low medium high xhigh max"
 readonly DSMAYAINS_DRAFTING_MODES="skip measure on"
+# How several GPUs share the model: split = layer split (each GPU runs layers of its own;
+# the default, as Maya's own setup writes it for these files), tp = tensor parallel (GPUs
+# of one kind split each layer between them, in pairs).
+readonly DSMAYAINS_MULTI_GPU_MODES="tp split"
+# The size of a tensor-parallel group the installer writes (Maya's --tp): pairs, as Maya's
+# own setup writes for the files it runs tensor parallel by itself.  Maya's tuning tries the
+# other sizes.
+readonly DSMAYAINS_TP_WIDTH=2
 # Seconds to wait for the service to load the model.
 readonly DSMAYAINS_HEALTH_TIMEOUT=3600
 
 # Settings: KEY -> default.  Values come from options > environment > install.conf > default.
 # GPU: empty or "auto" = the default GPUs, "all" = every usable GPU (see validate_gpus).
-readonly DSMAYAINS_KEYS="DESTDIR USER QUANT GPU CTX_SIZE THINKING DRAFTING WEB_PORT MAYA_PORT INTERFACES PARALLEL VISION"
+readonly DSMAYAINS_KEYS="DESTDIR USER QUANT GPU MULTI_GPU CTX_SIZE THINKING DRAFTING WEB_PORT MAYA_PORT INTERFACES PARALLEL VISION"
 declare -A DSMAYAINS_DEFAULT=(
-  [DESTDIR]=/opt/deepseek-maya [USER]=dsmaya [QUANT]=Maya-S [GPU]="" [CTX_SIZE]=524288
+  [DESTDIR]=/opt/deepseek-maya [USER]=dsmaya [QUANT]=Maya-S [GPU]="" [MULTI_GPU]=split [CTX_SIZE]=524288
   [THINKING]=high [DRAFTING]=skip [WEB_PORT]=58080 [MAYA_PORT]=58081 [INTERFACES]=all
   [PARALLEL]=1 [VISION]=yes
 )
@@ -137,6 +145,14 @@ Options asked interactively when not given (environment variable in brackets):
                            NVIDIA GPU but those with less than a quarter of the
                            memory of the largest one; all: those too; asked when
                            two or more GPUs are usable)
+  --multi-gpu split|tp     how two or more GPUs share the model: split = layer
+                           split (each GPU runs layers of its own, as Maya sets
+                           these files up), tp = tensor parallel (GPUs of one kind
+                           split each layer between them, in pairs; it can answer
+                           faster, but on some machines it reads long prompts much
+                           slower; with it Maya's tuning measures both and keeps
+                           the faster) [DSMAYA_MULTI_GPU] (default ${DSMAYAINS_DEFAULT[MULTI_GPU]}; asked
+                           when two or more GPUs are selected)
   --ctx-size N             maximum context in tokens: 262144 (256K), 524288 (512K),
                            786432 (768K; not tested by the Maya project) or
                            1048576 (1M) [DSMAYA_CTX_SIZE] (default ${DSMAYAINS_DEFAULT[CTX_SIZE]})
@@ -149,6 +165,10 @@ Options asked interactively when not given (environment variable in brackets):
                            the GPUs must be free) and keeps it only if it is
                            faster; on = used without measuring
                            [DSMAYA_DRAFTING] (default ${DSMAYAINS_DEFAULT[DRAFTING]})
+  --vision                 picture input: download the model's vision tower (1 GB),
+                           which the engine keeps in RAM (about 1 GB) while it runs
+  --no-vision              text only: neither the download nor that RAM
+                           [DSMAYA_VISION=yes|no] (default ${DSMAYAINS_DEFAULT[VISION]})
   --web-port PORT          web server (nginx) port [DSMAYA_WEB_PORT] (default ${DSMAYAINS_DEFAULT[WEB_PORT]})
   --interfaces all|IF[,IF...]
                            network interfaces on which the web server accepts
@@ -162,8 +182,6 @@ Options asked interactively when not given (environment variable in brackets):
 Options that are never asked:
   --parallel N             requests answered at once, 1-8; each keeps a whole
                            context in GPU memory [DSMAYA_PARALLEL] (default ${DSMAYAINS_DEFAULT[PARALLEL]})
-  --vision                 download the vision tower so that pictures can be read
-  --no-vision              text only [DSMAYA_VISION=yes|no] (default ${DSMAYAINS_DEFAULT[VISION]})
   --calibrate              let Maya tune the engine for this machine in this run:
                            it starts the model several times (12 to 40 minutes on
                            one GPU by Maya's estimate, more on several; needs the
@@ -222,6 +240,18 @@ confirm() {
 warn_continue() {
   warn "$1"
   confirm "Continue anyway?" || die "aborted (use --yes to continue despite warnings)"
+}
+
+ask_bool() {  # ask_bool KEY "question" [extra help]: sets VAL[KEY] to yes/no unless given by option/env
+  local DSMAYAINS_key=$1 DSMAYAINS_default=n
+  [[ -n ${DSMAYAINS_FROM_USER[$DSMAYAINS_key]:-} || $DSMAYAINS_INTERACTIVE != yes ]] && return 0
+  [[ -z ${3:-} ]] || printf '%s\n' "$3"
+  [[ ${DSMAYAINS_VAL[$DSMAYAINS_key]} != yes ]] || DSMAYAINS_default=y
+  if ask_yn "$2" "$DSMAYAINS_default"; then
+    DSMAYAINS_VAL[$DSMAYAINS_key]=yes
+  else
+    DSMAYAINS_VAL[$DSMAYAINS_key]=no
+  fi
 }
 
 ask() {  # ask KEY "prompt" [extra help]: sets VAL[KEY] unless given by option/env
@@ -301,11 +331,11 @@ parse_args() {
   while (($#)); do
     DSMAYAINS_opt=$1
     case $DSMAYAINS_opt in
-      --destdir|--user|--quant|--gpu|--ctx-size|--thinking|--drafting|--web-port|--maya-port|--interfaces|--parallel)
+      --destdir|--user|--quant|--gpu|--multi-gpu|--ctx-size|--thinking|--drafting|--web-port|--maya-port|--interfaces|--parallel)
         (($# >= 2)) || die "$DSMAYAINS_opt requires a value"
         DSMAYAINS_key=${DSMAYAINS_opt#--}; DSMAYAINS_key=${DSMAYAINS_key//-/_}; DSMAYAINS_key=${DSMAYAINS_key^^}
         DSMAYAINS_ARG[$DSMAYAINS_key]=$2; shift 2 ;;
-      --destdir=*|--user=*|--quant=*|--gpu=*|--ctx-size=*|--thinking=*|--drafting=*|--web-port=*|--maya-port=*|--interfaces=*|--parallel=*)
+      --destdir=*|--user=*|--quant=*|--gpu=*|--multi-gpu=*|--ctx-size=*|--thinking=*|--drafting=*|--web-port=*|--maya-port=*|--interfaces=*|--parallel=*)
         DSMAYAINS_key=${DSMAYAINS_opt%%=*}; DSMAYAINS_key=${DSMAYAINS_key#--}; DSMAYAINS_key=${DSMAYAINS_key//-/_}; DSMAYAINS_key=${DSMAYAINS_key^^}
         DSMAYAINS_ARG[$DSMAYAINS_key]=${DSMAYAINS_opt#*=}; shift ;;
       --vision) DSMAYAINS_ARG[VISION]=yes; shift ;;
@@ -639,6 +669,40 @@ gpu_cap_unknown() {
   gpu_selected "$(gpu_candidates)" | awk -F '\t' '$6 == "-" {printf "%s%s", (n++ ? ", " : ""), $2}'
 }
 
+# Check VAL[MULTI_GPU] (tp or split, any case).
+validate_multi_gpu() {
+  DSMAYAINS_VAL[MULTI_GPU]=${DSMAYAINS_VAL[MULTI_GPU],,}
+  [[ ${DSMAYAINS_VAL[MULTI_GPU]} =~ ^[a-z]+$ && " $DSMAYAINS_MULTI_GPU_MODES " == *" ${DSMAYAINS_VAL[MULTI_GPU]} "* ]] \
+    || die "--multi-gpu must be one of: $DSMAYAINS_MULTI_GPU_MODES (given: ${DSMAYAINS_VAL[MULTI_GPU]})"
+}
+
+# Ask how the GPUs share the model when two or more are selected.
+prompt_multi_gpu() {
+  [[ $(gpu_count) != 1 ]] || return 0
+  ask MULTI_GPU "Use of several GPUs (split, tp)" "How the selected GPUs share the model:
+  split  layer split: each GPU runs layers of its own (as Maya's own setup arranges these files)
+  tp     tensor parallel: GPUs of one kind split each layer between them, in pairs. It can answer faster;
+         on some machines it reads long prompts much slower (Maya calls it experimental for these files).
+         With tp, Maya's tuning measures both and takes the layer split when that answers clearly faster."
+  validate_multi_gpu
+}
+
+# How several GPUs share the model, for the summary (nothing to say for one GPU).
+multi_gpu_label() {
+  if [[ ${DSMAYAINS_VAL[MULTI_GPU]} == tp ]]; then
+    echo "tensor parallel (--tp $DSMAYAINS_TP_WIDTH: GPUs of one kind in pairs)"
+  else
+    echo "layer split (each GPU runs layers of its own)"
+  fi
+}
+
+# The value of Maya's MAYA_DS4_TP_GGUF_UNEVEN for this installation: 1 lets the experts of
+# a GGUF file be split between the GPUs of a tensor-parallel group, which Maya leaves off by
+# itself; 0 for the layer split and for one GPU.
+tp_uneven() {
+  if [[ $(gpu_count) != 1 && ${DSMAYAINS_VAL[MULTI_GPU]} == tp ]]; then echo 1; else echo 0; fi
+}
+
 # Print the NVIDIA driver version (the oldest if the GPUs disagree), or nothing.
 nvidia_driver_version() {
   local DSMAYAINS_v
@@ -772,6 +836,7 @@ prompt_values() {
   ask CTX_SIZE "Maximum context in tokens" "Context sizes: 262144 (256K), 524288 (512K), 786432 (768K; not tested by the Maya project), 1048576 (1M)"
   ask THINKING "Thinking level (none, low, medium, high, xhigh, max, or 1-100)"
   ask DRAFTING "Drafting (skip: no drafter; measure: Maya measures it, 10 to 30 minutes; on: use the drafter)"
+  ask_bool VISION "Enable picture input?" "Picture input: Maya downloads the model's vision tower (1 GB) and the engine keeps it in RAM (about 1 GB) as long as it runs; text only saves both."
   ask WEB_PORT "Web server port"
 }
 
@@ -813,6 +878,7 @@ validate() {
   done
   ((DSMAYAINS_VAL[WEB_PORT] != DSMAYAINS_VAL[MAYA_PORT])) || die "the web server port and the Maya port must differ"
   validate_gpus
+  validate_multi_gpu
   validate_interfaces
 }
 
@@ -821,13 +887,16 @@ thinking_label() {
 }
 
 show_summary() {
-  local DSMAYAINS_ctx=${DSMAYAINS_VAL[CTX_SIZE]} DSMAYAINS_note="" DSMAYAINS_vision="yes" DSMAYAINS_tuning="no (--no-calibrate; this run only)" DSMAYAINS_others DSMAYAINS_gpus DSMAYAINS_gpu_title="GPU"
+  local DSMAYAINS_ctx=${DSMAYAINS_VAL[CTX_SIZE]} DSMAYAINS_note="" DSMAYAINS_vision="yes" DSMAYAINS_tuning="no (--no-calibrate; this run only)" DSMAYAINS_others DSMAYAINS_gpus DSMAYAINS_gpu_title="GPU" DSMAYAINS_multi=""
   [[ $DSMAYAINS_ctx != 786432 ]] || DSMAYAINS_note="; not tested by the Maya project"
   [[ ${DSMAYAINS_VAL[VISION]} == yes ]] || DSMAYAINS_vision="no (text only)"
   [[ $DSMAYAINS_CALIBRATE != yes ]] || DSMAYAINS_tuning="yes (Maya's --calibrate, the model started several times; --no-calibrate leaves it out)"
   # One GPU a line; the layers of the model are split across several.
   DSMAYAINS_gpus=$(gpu_lines | sed '2,$s/^/                         /')
-  [[ $(gpu_count) == 1 ]] || DSMAYAINS_gpu_title="GPUs (layers split)"
+  if [[ $(gpu_count) != 1 ]]; then
+    DSMAYAINS_gpu_title="GPUs"
+    DSMAYAINS_multi=$'\n'"  Use of several GPUs  : $(multi_gpu_label)"
+  fi
   cat <<EOF
 
 Installation settings:
@@ -835,7 +904,7 @@ Installation settings:
   Service user         : ${DSMAYAINS_VAL[USER]}
   Model                : $DSMAYAINS_MODEL ${DSMAYAINS_VAL[QUANT]} ($(quant_field 4); download $(quant_field 5) GB)
   Engine               : Project Maya $DSMAYAINS_MAYA_VERSION (compiled on this machine with CUDA 13)
-  $(printf '%-21s' "$DSMAYAINS_gpu_title"): $DSMAYAINS_gpus
+  $(printf '%-21s' "$DSMAYAINS_gpu_title"): $DSMAYAINS_gpus$DSMAYAINS_multi
   Context size         : $DSMAYAINS_ctx tokens ($(ctx_label "$DSMAYAINS_ctx")$DSMAYAINS_note)
   Thinking             : $(thinking_label)
   Drafting             : ${DSMAYAINS_VAL[DRAFTING]}
@@ -1181,6 +1250,9 @@ write_key_files() {
 #   --setup           without it a re-run with a configuration starts the server instead
 #   --port            without it the setup writes port 8080 into the configuration
 #   --gpu / --gpus    without them the setup makes its own choice of GPUs
+#   --env MAYA_DS4_TP_GGUF_UNEVEN=1|0
+#                     without it the setup keeps the value of the configuration before, which
+#                     may be for the other use of several GPUs (see set_gpu_layout)
 #   --drafting        without it the speed calibration runs (--yes measures)
 #   --download-model  without it nothing is downloaded and the setup still exits with 0
 # The exit code is therefore not trusted: the files the service needs are checked afterwards.
@@ -1213,7 +1285,7 @@ setup_maya() {
     --models-dir "$DSMAYAINS_d/models" --parallel "${DSMAYAINS_VAL[PARALLEL]}"
     --drafting "$DSMAYAINS_drafting")
   [[ ${DSMAYAINS_VAL[VISION]} == yes ]] || DSMAYAINS_args+=(--no-vision)
-  DSMAYAINS_args+=(--env MAYA_DS4_SLOT_KEEP=1)
+  DSMAYAINS_args+=(--env MAYA_DS4_SLOT_KEEP=1 --env "MAYA_DS4_TP_GGUF_UNEVEN=$(tp_uneven)")
   DSMAYAINS_start=$(date +%s)
   info "Running maya.sh ${DSMAYAINS_args[*]}"
   info "This compiles the engine (minutes to half an hour at the first installation) and downloads the model ($(quant_field 5) GB for ${DSMAYAINS_VAL[QUANT]}); it can take hours. Log: $DSMAYAINS_log"
@@ -1234,6 +1306,9 @@ setup_maya() {
   DSMAYAINS_got=$(json_get "$DSMAYAINS_cfg" gpu | tr -d '[] ')
   [[ $DSMAYAINS_got == "$DSMAYAINS_gpu" ]] \
     || die "$DSMAYAINS_cfg runs on the GPUs '${DSMAYAINS_got:-unknown}' (nvidia-smi's numbers), not on the selected '$DSMAYAINS_gpu' (see $DSMAYAINS_log)"
+  DSMAYAINS_got=$(json_get "$DSMAYAINS_cfg" env MAYA_DS4_TP_GGUF_UNEVEN)
+  [[ $DSMAYAINS_got == "$(tp_uneven)" ]] \
+    || die "$DSMAYAINS_cfg has MAYA_DS4_TP_GGUF_UNEVEN '${DSMAYAINS_got:-unset}' in its \"env\", not '$(tp_uneven)' as given to Maya's setup (see $DSMAYAINS_log)"
   # The pack is where the configuration says (Maya puts it in maya-ds4/ inside the folder
   # of the quantization).
   DSMAYAINS_pack=$(config_arg "$DSMAYAINS_cfg" --pack)
@@ -1252,6 +1327,56 @@ setup_maya() {
   fi
 }
 
+# How two or more GPUs share the model (--multi-gpu).  Maya's engine takes the size of a
+# tensor-parallel group as --tp N in the configuration's "args": N GPUs of one kind (the
+# same memory) split each layer between them, the others run layers of their own; 1 is the
+# layer split.  Maya's setup has no option for it and writes --tp 1 for the GGUF files this
+# installer offers, because the experts of Maya's own quantizations split between GPUs only
+# with MAYA_DS4_TP_GGUF_UNEVEN=1 in the configuration's "env" (setup_maya gives that to the
+# setup); with a configuration before, the setup keeps that one's --tp.  So --tp is set
+# here after each setup run, before the tuning, which starts from it.  Done as the service
+# user, with the service stopped, through a temporary file.  One GPU: nothing to set.
+set_gpu_layout() {
+  local DSMAYAINS_cfg DSMAYAINS_tp=1
+  [[ $(gpu_count) != 1 ]] || return 0
+  DSMAYAINS_cfg=$(maya_config)
+  [[ ${DSMAYAINS_VAL[MULTI_GPU]} != tp ]] || DSMAYAINS_tp=$DSMAYAINS_TP_WIDTH
+  run_as "${DSMAYAINS_VAL[USER]}" "${DSMAYAINS_VAL[DESTDIR]}" python3 -I -c '
+import json, os, sys
+path, tp = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as f:
+    cfg = json.load(f)
+args = cfg.get("args") if isinstance(cfg, dict) else None
+if not isinstance(args, list):
+    sys.exit("no engine arguments in " + path)
+if "--tp" in args[:-1]:
+    args[args.index("--tp") + 1] = tp
+else:
+    args += ["--tp", tp]
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=1)
+os.replace(tmp, path)
+' "$DSMAYAINS_cfg" "$DSMAYAINS_tp" </dev/null || die "cannot set the use of the GPUs (--tp) in $DSMAYAINS_cfg"
+  info "Use of several GPUs: $(multi_gpu_label)"
+}
+
+# tp_sweep FILE: what Maya's tuning measured for each size of a tensor-parallel group it
+# tried (installer.calibration.tp_sweep in the configuration), a line each:
+# "<--tp><TAB><tokens/s answering, the median><TAB><tokens/s reading a long prompt>".
+tp_sweep() {
+  python3 -I -c '
+import json, statistics, sys
+try:
+    sweep = json.load(open(sys.argv[1], encoding="utf-8"))["installer"]["calibration"]["tp_sweep"]
+    for tp in sorted(sweep, key=int):
+        r = sweep[tp]
+        print("%d\t%.1f\t%d" % (int(tp), statistics.median(r["decode"]), r["prompt"]))
+except Exception:
+    sys.exit(0)
+' "$1" 2>/dev/null || true
+}
+
 # Maya's tuning for this machine (--calibrate; default, --no-calibrate leaves it out): it
 # measures how the GPUs are best grouped (--tp) and how many CPU threads the engine should
 # use (--cpu-threads), each setting with a start of the model of its own, and writes the
@@ -1264,9 +1389,14 @@ setup_maya() {
 # settings of the setup, which is a warning here and not an error.  Maya's setup writes the
 # "installer" part of the configuration anew, so installer.calibration is there only when
 # this run has tuned.
+# With several GPUs the tuning starts from the --tp of set_gpu_layout and also measures the
+# other groupings the engine can form: it keeps another one only when that answers more
+# than 5% faster, and it never gives up the one it started from for reading a long prompt
+# slowly.  What it measured is shown, with a warning when the grouping it kept reads a long
+# prompt much slower than another one.
 # shellcheck disable=SC2016
 calibrate_maya() {
-  local DSMAYAINS_d=${DSMAYAINS_VAL[DESTDIR]} DSMAYAINS_u=${DSMAYAINS_VAL[USER]} DSMAYAINS_tree DSMAYAINS_cfg DSMAYAINS_log DSMAYAINS_rc=0 DSMAYAINS_date DSMAYAINS_speed DSMAYAINS_tp DSMAYAINS_threads
+  local DSMAYAINS_d=${DSMAYAINS_VAL[DESTDIR]} DSMAYAINS_u=${DSMAYAINS_VAL[USER]} DSMAYAINS_tree DSMAYAINS_cfg DSMAYAINS_log DSMAYAINS_rc=0 DSMAYAINS_date DSMAYAINS_speed DSMAYAINS_tp DSMAYAINS_threads DSMAYAINS_sweep DSMAYAINS_t DSMAYAINS_dec DSMAYAINS_read DSMAYAINS_kept_read="" DSMAYAINS_best_read=0 DSMAYAINS_best_tp=""
   [[ $DSMAYAINS_CALIBRATE == yes ]] || return 0
   DSMAYAINS_tree=$(maya_tree)
   DSMAYAINS_cfg=$(maya_config)
@@ -1288,6 +1418,18 @@ calibrate_maya() {
   DSMAYAINS_threads=$(config_arg "$DSMAYAINS_cfg" --cpu-threads)
   [[ -n $DSMAYAINS_threads ]] || DSMAYAINS_threads="left to the engine"
   info "Tuning: --tp ${DSMAYAINS_tp:-unset}, CPU threads $DSMAYAINS_threads$DSMAYAINS_speed"
+  [[ $(gpu_count) != 1 ]] || return 0
+  # Several GPUs: what was measured for each grouping (1 = the layer split).
+  DSMAYAINS_sweep=$(tp_sweep "$DSMAYAINS_cfg")
+  [[ -n $DSMAYAINS_sweep ]] || return 0
+  while IFS=$'\t' read -r DSMAYAINS_t DSMAYAINS_dec DSMAYAINS_read; do
+    info "  measured with --tp $DSMAYAINS_t$([[ $DSMAYAINS_t != 1 ]] || echo " (layer split)"): $DSMAYAINS_dec tokens/s answering, $DSMAYAINS_read tokens/s reading a long prompt$([[ $DSMAYAINS_t != "$DSMAYAINS_tp" ]] || echo " (kept)")"
+    [[ $DSMAYAINS_t != "$DSMAYAINS_tp" ]] || DSMAYAINS_kept_read=$DSMAYAINS_read
+    if ((DSMAYAINS_read > DSMAYAINS_best_read)); then DSMAYAINS_best_read=$DSMAYAINS_read; DSMAYAINS_best_tp=$DSMAYAINS_t; fi
+  done <<<"$DSMAYAINS_sweep"
+  if [[ -n $DSMAYAINS_kept_read ]] && ((DSMAYAINS_kept_read > 0 && DSMAYAINS_kept_read * 10 < DSMAYAINS_best_read * 6)); then
+    warn "with --tp $DSMAYAINS_tp the engine reads a long prompt at $DSMAYAINS_kept_read tokens/s, with --tp $DSMAYAINS_best_tp at $DSMAYAINS_best_read: where long prompts matter (coding agents, large files), re-run the installer with --multi-gpu $([[ $DSMAYAINS_best_tp == 1 ]] && echo split || echo tp)"
+  fi
 }
 
 # Maya's setup has no option for the thinking level and writes "reasoning_effort": "high"
@@ -1767,7 +1909,12 @@ cleanup_old_models() {
 }
 
 finish() {
-  local DSMAYAINS_ip DSMAYAINS_host
+  local DSMAYAINS_ip DSMAYAINS_host DSMAYAINS_tp DSMAYAINS_layout=""
+  # What the configuration says now: the tuning may have changed the grouping of the GPUs.
+  if [[ $(gpu_count) != 1 ]]; then
+    DSMAYAINS_tp=$(config_arg "$(maya_config)" --tp)
+    if [[ ${DSMAYAINS_tp:-1} == 1 ]]; then DSMAYAINS_layout=" (layer split)"; else DSMAYAINS_layout=" (tensor parallel, --tp $DSMAYAINS_tp)"; fi
+  fi
   DSMAYAINS_ip=$(listen_addresses | sed -n '1p')
   [[ -n $DSMAYAINS_ip ]] || DSMAYAINS_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
   [[ $DSMAYAINS_ip != *:* ]] || DSMAYAINS_ip="[$DSMAYAINS_ip]"
@@ -1779,7 +1926,7 @@ $DSMAYAINS_MODEL (${DSMAYAINS_VAL[QUANT]}) with Project Maya $DSMAYAINS_MAYA_VER
   OpenAI API      : http://$DSMAYAINS_host/v1     (/v1/chat/completions, /v1/responses, /v1/models)
   Anthropic API   : http://$DSMAYAINS_host        (/v1/messages)
   Model name      : ${DSMAYAINS_MODEL_ID:-see /v1/models}
-  GPUs            : $(gpu_label)
+  GPUs            : $(gpu_label)$DSMAYAINS_layout
   Context         : ${DSMAYAINS_N_CTX:-${DSMAYAINS_VAL[CTX_SIZE]}} tokens
   Thinking        : $(thinking_label) (when a request names no level)
   Services        : $DSMAYAINS_UNIT, nginx.service
@@ -1801,6 +1948,7 @@ do_install() {
   prompt_values
   validate
   prompt_gpus
+  prompt_multi_gpu
   prompt_interfaces
   prompt_ufw
   show_summary
@@ -1814,6 +1962,7 @@ do_install() {
   install_maya
   write_key_files
   setup_maya
+  set_gpu_layout
   calibrate_maya
   set_thinking
   remove_other_configs
