@@ -4,7 +4,7 @@ DeepSeek-V4.1-Flash-1214 installer script for Ubuntu 26.04 LTS Resolute Raccoon 
 
 The installer sets up Project Maya v1.2.48 and DeepSeek-V4.1-Flash-1214 as a systemd service behind nginx, for web browsers (PC and smartphone) and coding agents on an intranet. Compiling the engine, downloading the model and writing the engine configuration are left to Maya's own setup (`maya.sh`); this installer adds the CUDA toolkit and the other apt packages, the service user, the systemd unit, the nginx site, ufw rules, the selection of GPUs and network interfaces, and an uninstaller.
 
-> **Status**: the installer `install-deepseek-maya.sh` is implemented but **has never been run on real hardware**: the development machine has no supported GPU. What was checked there, and what remains to be checked on real hardware, is listed under [Verification](#verification).
+> **Status**: the installer `install-deepseek-maya.sh` has been run on one real machine (2026-12-31; two GPUs, `Maya-S`): an installation and a re-run went through, and the web chat works. Much is still untried, among it coding agents, `--uninstall`, the other quantizations and `--drafting measure`. What was seen there, what was checked on the development machine and what remains to be checked is listed under [Verification](#verification).
 
 ## Prerequisites
 
@@ -291,9 +291,9 @@ When the model declines a request it should not have declined, the request can b
 
 ## Known limitations
 
-- Not yet run on real hardware (see below).
+- Run on one real machine only, with one set of settings (see [Verification](#verification)).
 - NVIDIA GPUs of the RTX 20 series or newer only. AMD GPUs, Intel Arc, older NVIDIA GPUs (V100, GTX 10) and WSL are not supported.
-- Several GPUs: nothing about them could be tried on the development machine or can be on the planned test machine, which has one GPU. By default every usable GPU is taken, also one that another service uses.
+- Several GPUs: nothing about them could be tried on the development machine. By default every usable GPU is taken, also one that another service uses.
 - The tuning is done again in every run of the installer unless `--no-calibrate` is given, and starts the model several times (by Maya's estimate 12 to 40 minutes for one GPU, more for several).
 - The context size 768K is outside Maya's own choices and untested by the Maya project.
 - Does not run at the same time as the services of glm-maya-installer-for-resolute and qwen-strata-installer-for-resolute; installing one of the three stops and disables the other two.
@@ -310,9 +310,21 @@ When the model declines a request it should not have declined, the request can b
 
 ## Verification
 
-The installer has not been run as a whole: the development machine has no supported GPU. What is written here about Maya comes from reading the documentation and the source of Maya v1.2.48, and what is written about the apt packages from the package index and the package contents of Ubuntu 26.04.1 (`cuda-toolkit-13` 13.1.1 in `multiverse`; its headers accept GCC up to 15; `nvcc` is installed as `/usr/local/cuda-13.1/bin/nvcc`, where Maya looks for it).
+The development machine has no supported GPU, so the installer cannot be run as a whole there. What is written here about Maya comes from reading the documentation and the source of Maya v1.2.48, and what is written about the apt packages from the package index and the package contents of Ubuntu 26.04.1 (`cuda-toolkit-13` 13.1.1 in `multiverse`; its headers accept GCC up to 15; `nvcc` is installed as `/usr/local/cuda-13.1/bin/nvcc`, where Maya looks for it).
 
-Checked on the development machine (2026-12-31), without root and without a GPU, by sourcing the installer into test scripts:
+Run on real hardware (2026-12-31, by the user; AMD Ryzen 9 7950X, 192 GB DDR5-5600, 2 x NVIDIA GeForce RTX 3060 12 GB; reported in words, no logs were kept here):
+
+- An installation of `Maya-S` with `--drafting skip` on both GPUs and with the tuning ran to its end. Some of the other settings were not the defaults; which ones was not recorded.
+- It follows that on this machine the engine builds, that Maya's setup runs without questions with the options the installer gives it (`--model deepseek-1214-maya-s`, `--gpus N,M`) and writes the configuration, the GPUs and the pack as the installer checks them, that the service starts under the unit, and that the installer's own tests at the end pass (the installer stops at the first one that fails): `/health`, 401 without the API key and 200 with it, the refused change of Maya's port, the context size in `/v1/models`, a chat completion.
+- The tuning ran and finished, and the installer reported its result.
+- Maya downloaded the DSpark drafter although `--drafting skip` was given, as described under [Quantization](#quantization).
+- The download of the model ran at about 33 MB/s on a line of 1 Gbps or more; the limit was probably somewhere on the route (from the development machine one connection to the same file gave about 79 MB/s).
+- The web chat works, with the API key entered in the page.
+- A re-run of the installer with the same settings went through.
+- Speed: just under 20 tokens/s while answering, as the server's lines in `systemctl status deepseek-maya` show. glm-maya-installer-for-resolute with `Maya-M-Derisked` gave about the same on the same machine.
+- While it answers, the engine keeps one thread busy on each physical core and leaves the second threads of the cores alone, as its source says.
+
+Checked on the development machine (2026-12-31, before that run), without root and without a GPU, by sourcing the installer into test scripts:
 
 - `bash -n` and `shellcheck` (0.11): no findings
 - Settings: the order option, environment variable, `install.conf`, default; the five quantizations in any case, with Maya's setup id, key and folder of each; an unknown quantization and each of Unsloth's seven files that are not offered stop the installer; the options for the API key of earlier installers are refused as unknown, and their environment variables and their lines in an `install.conf` are not read; the tuning is on unless `--no-calibrate` or `DSMAYA_CALIBRATE=no` is given (the option wins over the environment, an invalid value stops), and is neither saved in nor read from `install.conf`; the summary, the help and the list of quantizations in the question
@@ -326,29 +338,26 @@ Checked on the development machine (2026-12-31), without root and without a GPU,
 - The installer's own tests at the end (`smoke_test`) against that server through that nginx (20 checks): all of them pass, among them that the port change is refused, with a request that Maya itself would refuse too if it got through; they stop the installer when the server reports another context size and when the site lets a change of the port through
 - The offer to delete other quantizations: only their own folders in the two folders of the model, never `dspark/`, `vision/`, `Engram-Q6_K/`, `refusal-directions/` or a folder the installer does not offer, not a folder that a symbolic link points into, and not when the installer does not run interactively
 
-Not checked at all: everything that needs root or the GPU (apt, the service user, the real Maya setup, systemd, ufw, the final tests, `--uninstall`).
+Still to be done on real hardware:
 
-To be done on real hardware (planned machine: Ryzen Threadripper PRO 3995WX, 512 GB DDR4-3200, GeForce RTX 5080 Ti 12 GB):
-
-- `apt-get install --no-install-recommends cuda-toolkit-13` provides `nvcc` (the installer stops after apt if it finds none)
-- The GPUs selected by PCI address are the ones Maya loads (compare the memory in use per GPU in `nvidia-smi`); with several GPUs, which the planned machine does not have: `--gpus N,M`, the default selection, and how the engine shares the model between them
-- The engine builds with `cuda-toolkit-13`, `g++` 15.2 and Python 3.14 (Maya's Python packages install into `.venv`); if the build refuses the compiler, `g++-14` with Maya's `--host-compiler g++-14` is the fallback
-- Maya's setup runs to the end without a terminal and without questions with `--yes --plain --no-start --download-model --model deepseek-1214-maya-s`, writes `maya-deepseek-1214-maya-s.json` with `installer.ds4_quant` `1214-maya-s`, `"gpu"` and the pack as `--pack` in its arguments, and puts the files where the installer expects them (`models/DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-S`, and `models/DeepSeek-V4.1-Flash-1214-GGUF/<name>` for Unsloth's)
-- The tuning as it runs by default (`maya.sh --config <configuration> --calibrate --no-start --plain` without a terminal): that it asks nothing and ends with 0, the time it takes, what it writes (`--tp` and `--cpu-threads` in the configuration, `installer.calibration` with `date` and `tok_s`, `calibration.json` in `<destdir>/.config/project-maya/`), that a run with `--no-calibrate` keeps the result, and what Maya does with 1 to 1.5 GiB of GPU memory in use (it should tune and say so) and with more (it should skip, and the installer warn)
+- `apt-get install --no-install-recommends cuda-toolkit-13` on a machine that has no CUDA toolkit yet provides `nvcc` (the installer stops after apt if it finds none; the test machine may have had the package from glm-maya-installer-for-resolute already)
+- ufw: the question, the rules that are added and removed
+- The GPUs selected by PCI address are the ones Maya loads (compare the memory in use per GPU in `nvidia-smi`); a selection of one GPU of two, and how the engine shares the model between two GPUs (the tuning's result)
+- That the files are where the installer expects them for the offer to delete (`models/DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-S`, and `models/DeepSeek-V4.1-Flash-1214-GGUF/<name>` for Unsloth's)
+- The tuning: the time it takes, what it writes (`--tp` and `--cpu-threads` in the configuration, `installer.calibration` with `date` and `tok_s`, `calibration.json` in `<destdir>/.config/project-maya/`), that a run with `--no-calibrate` keeps the result, and what Maya does with 1 to 1.5 GiB of GPU memory in use (it should tune and say so) and with more (it should skip, and the installer warn)
 - One of Unsloth's quantizations (`UD-Q4_K_XL` or `UD-Q8_K_XL`): Maya's setup takes it by its setup id, leaves out Unsloth's own table file and uses Maya's tables
 - The refusal direction: whether Maya's repository has the file for this model, that the configuration then has `"ablate"` and `--ablate ... --ablate-default off`, that answers are unchanged without `"ablate": true`, and that the installer's rewriting of `reasoning_effort` leaves it in place
-- The service starts with each context size, in particular 786432 (768K) and 1048576 (1M), and `/v1/models` reports it
+- The service starts with each of the four context sizes, in particular 786432 (768K) and 1048576 (1M), and `/v1/models` reports it
 - `MAYA_API_KEY`, `MAYA_MODEL_MANAGEMENT=0` and `MAYA_UPDATE_CHECK=0` from the unit's `EnvironmentFile` are what the server enforces; with the key, the Models page cannot delete the installed model, as read in the source (see [Engine](#engine))
 - Each `--thinking` value is accepted at start (Maya stops the start for a value it does not take), and a number such as `42` works
 - A thinking level saved in the settings of the web page is written to `maya-<name>.shared-settings.json`, is reported by `GET /settings` (`defaults.reasoning_effort`) and makes the installer warn at the end of a re-run; after clearing it in the page the warning is gone
 - `--drafting measure`: after a measurement the configuration has `installer.speed_calibration.kept` (`dspark` or `none`) and the installer reports the result; with more than 1.5 GiB of a GPU's memory in use the installer warns before Maya's setup and stops after it, and the configuration then runs without the drafter (first installation) or as before (re-run)
-- A complete installation, a re-run, a re-run with another quantization (the configuration of the first one is removed, the service starts the new one), and `--uninstall`
+- A re-run with another quantization (the configuration of the first one is removed, the service starts the new one), and `--uninstall` with a fresh installation after it
 - Whether Maya downloads its Q6_K n-gram tables again after a change of the quantization (between two of Project Maya's quantizations, between two of Unsloth's, and across), and that the folders the installer offers to delete are the right ones and can be deleted without breaking the installed quantization
-- The body of `/health` (`"status": "ok"`, `"unloaded": false`, `max_context`, `model`, `defaults.reasoning_effort`) and of `/v1/models` (`context_length`) as the installer reads them, and `GET /status` as the management request of the final test
 - `logrotate -d /etc/logrotate.d/deepseek-maya`
-- Through nginx: the web chat (PC and smartphone) says "API key needed" until the key is entered under Settings › Connect your tools and works afterwards, with the token usage in the page's settings (`GET /api/usage`); replies from `/v1/chat/completions` and `/v1/messages` to a coding agent that was given the key, and 401 for both with a placeholder key (Maya answers 401 to a request without the key before it reads the body, as the installer's own test expects); the Port field of the page's settings answers with an error (403) and Maya stays on its port; Maya treats no other spelling of a path as `/api/port` than the ones nginx refuses
+- Through nginx: the web chat on a smartphone, and the token usage in the page's settings (`GET /api/usage`); replies from `/v1/chat/completions` and `/v1/messages` to a coding agent that was given the key, and 401 for both with a placeholder key; the Port field of the page's settings answers with an error (403) and Maya stays on its port; Maya treats no other spelling of a path as `/api/port` than the ones nginx refuses
 - A web chat and a coding agent taking turns reuse their kept conversations
 - `systemctl stop` and `restart` timings
 - With glm-maya-installer-for-resolute and qwen-strata-installer-for-resolute installed: installing any one of the three stops and disables the other two, `systemctl start` of one stops the one that is running, and only the enabled one starts at boot
 - Side by side with plamo-3-translate-installer-for-resolute, each on its own GPU, and after a reboot Maya started only when the llama-server of plamo-3-translate has loaded its model (`systemd-analyze critical-chain deepseek-maya.service`, journal timestamps)
-- Speed (reading a prompt and writing an answer) with `Maya-S` at 256K, 512K, 768K and 1M, with and without the tuning, and whether `--drafting measure` keeps the drafter
+- Speed measured with Maya's own tools (`maya.sh --bench`, `tools/agent_bench.py`), at the four context sizes, with and without the tuning, and whether `--drafting measure` keeps the drafter and what it gains
