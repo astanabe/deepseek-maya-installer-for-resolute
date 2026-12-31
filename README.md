@@ -4,7 +4,7 @@ DeepSeek-V4.1-Flash-1214 installer script for Ubuntu 26.04 LTS Resolute Raccoon 
 
 The installer sets up Project Maya v1.2.48 and DeepSeek-V4.1-Flash-1214 as a systemd service behind nginx, for web browsers (PC and smartphone) and coding agents on an intranet. Compiling the engine, downloading the model and writing the engine configuration are left to Maya's own setup (`maya.sh`); this installer adds the CUDA toolkit and the other apt packages, the service user, the systemd unit, the nginx site, ufw rules, the selection of GPUs and network interfaces, and an uninstaller.
 
-> **Status**: the installer `install-deepseek-maya.sh` has been run on one real machine (2026-12-31; two GPUs, `Maya-S`, a context of 1M): an installation and a re-run went through, and the web chat works. Much is still untried, among it coding agents, `--uninstall`, the other quantizations and `--drafting measure`. What was seen there, what was checked on the development machine and what remains to be checked is listed under [Verification](#verification).
+> **Status**: the installer `install-deepseek-maya.sh` has been run on one real machine (2026-12-31 and 2027-01-01; two GPUs, `Maya-S`): an installation and re-runs went through, among them one with tensor parallel and without picture input, and the web chat works. Much is still untried, among it coding agents, `--uninstall`, the other quantizations and `--drafting measure`. What was seen there, what was checked on the development machine and what remains to be checked is listed under [Verification](#verification).
 
 ## Prerequisites
 
@@ -309,7 +309,7 @@ When the model declines a request it should not have declined, the request can b
 - Run on one real machine only, with one set of settings (see [Verification](#verification)).
 - NVIDIA GPUs of the RTX 20 series or newer only. AMD GPUs, Intel Arc, older NVIDIA GPUs (V100, GTX 10) and WSL are not supported.
 - Several GPUs: nothing about them could be tried on the development machine. By default every usable GPU is taken, also one that another service uses.
-- Tensor parallel (`--multi-gpu tp`) is an experimental setting of Maya for these files and has not been run with this installer on real hardware; on some machines it reads long prompts much slower than the layer split (see Use of several GPUs under [Options](#options)). With the tuning, the grouping of the GPUs in use can differ from the one selected.
+- Tensor parallel (`--multi-gpu tp`) is an experimental setting of Maya for these files; on the one machine it was run on it answered faster, but on some machines it reads long prompts much slower than the layer split (see Use of several GPUs under [Options](#options)). With the tuning, the grouping of the GPUs in use can differ from the one selected.
 - The tuning is done again in every run of the installer unless `--no-calibrate` is given, and starts the model several times (by Maya's estimate 12 to 40 minutes for one GPU, more for several).
 - The context size 768K is outside Maya's own choices and untested by the Maya project.
 - Does not run at the same time as the services of glm-maya-installer-for-resolute and qwen-strata-installer-for-resolute; installing one of the three stops and disables the other two.
@@ -339,6 +339,7 @@ Run on real hardware (2026-12-31, by the user; AMD Ryzen 9 7950X, 192 GB DDR5-56
 - A re-run of the installer with the same settings went through.
 - Speed: just under 20 tokens/s while answering, as the server's lines in `systemctl status deepseek-maya` show. glm-maya-installer-for-resolute with `Maya-M-Derisked` gave about the same on the same machine.
 - While it answers, the engine keeps one thread busy on each physical core and leaves the second threads of the cores alone, as its source says.
+- 2027-01-01, on the same machine: a re-installation with `--multi-gpu tp` and `--no-vision` went through. The tuning kept tensor parallel, and the web chat then answered at about 25 tokens/s, against just under 20 before (with the layer split and with picture input); the difference can be felt. The tuning's figures for the two groupings, and so the speed of reading long prompts with each, were not recorded here.
 
 Checked on the development machine (2026-12-31, before that run), without root and without a GPU, by sourcing the installer into test scripts:
 
@@ -360,8 +361,8 @@ Still to be done on real hardware:
 - `apt-get install --no-install-recommends cuda-toolkit-13` on a machine that has no CUDA toolkit yet provides `nvcc` (the installer stops after apt if it finds none; the test machine may have had the package from glm-maya-installer-for-resolute already)
 - ufw: the question, the rules that are added and removed
 - The GPUs selected by PCI address are the ones Maya loads (compare the memory in use per GPU in `nvidia-smi`); a selection of one GPU of two
-- `--no-vision`: that Maya's setup then downloads no vision tower and the engine starts without it, and how much RAM and GPU memory that leaves free
-- `--multi-gpu tp` and `split` (the run of 2026-12-31 was made before the option existed, with the layer split Maya's setup writes): that the engine forms the group with `MAYA_DS4_TP_GGUF_UNEVEN=1` and `--tp 2` (its start log says so) and starts with the layer split otherwise, what the tuning measures for both and which one it keeps (`installer.calibration.tp_sweep` as the installer reads it), the speeds of answering and of reading long prompts with each, and that a re-run that changes the choice changes the configuration
+- `--no-vision` (the service ran with it): how much RAM and GPU memory it leaves free, and on a new installation that Maya's setup downloads no vision tower
+- `--multi-gpu tp` (run once, kept by the tuning) and `split`: what the tuning measures for both (`installer.calibration.tp_sweep` as the installer reads it), in particular the speed of reading long prompts with each, a case in which the tuning takes the layer split, and that a re-run that changes the choice back changes the configuration
 - That the files are where the installer expects them for the offer to delete (`models/DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-S`, and `models/DeepSeek-V4.1-Flash-1214-GGUF/<name>` for Unsloth's)
 - The tuning: the time it takes, what it writes (`--tp` and `--cpu-threads` in the configuration, `installer.calibration` with `date` and `tok_s`, `calibration.json` in `<destdir>/.config/project-maya/`), that a run with `--no-calibrate` keeps the result, and what Maya does with 1 to 1.5 GiB of GPU memory in use (it should tune and say so) and with more (it should skip, and the installer warn)
 - One of Unsloth's quantizations (`UD-Q4_K_XL` or `UD-Q8_K_XL`): Maya's setup takes it by its setup id, leaves out Unsloth's own table file and uses Maya's tables
